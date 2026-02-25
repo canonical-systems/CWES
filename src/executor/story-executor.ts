@@ -2,13 +2,11 @@ import Anthropic from '@anthropic-ai/sdk';
 import { execSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
-import { logger } from '../utils/logger';
-import { AzureDevOpsAdapter } from '../adapters/planning/azure-devops-adapter';
 
 export interface StoryExecutorConfig {
   apiKey?: string;
   model?: string;
-  maxTurns?: number; // retained for interface compatibility — not used in 3-pass model
+  maxTurns?: number;
   agentTimeoutMs?: number;
   repoPath: string;
   repoRemoteUrl?: string;
@@ -27,13 +25,25 @@ export interface StoryExecutionOutcome {
   turnCount: number;
 }
 
-const AGENT_TIMEOUT_MS = 600_000; // 10 minutes per story
+const AGENT_TIMEOUT_MS = 600_000;
 const DEFAULT_MODEL = 'claude-sonnet-4-6';
 const START_DELAY_MS = 10_000;
-
-// Sonnet 4-6 pricing (per million tokens)
 const COST_PER_M_INPUT = 3.0;
 const COST_PER_M_OUTPUT = 15.0;
+
+/**
+ * Simple logger implementation for CWES package.
+ * Avoids dependency on App/backend logger.
+ */
+const logger = {
+  info: (message: string) => console.log(`[INFO] ${message}`),
+  warn: (message: string) => console.warn(`[WARN] ${message}`),
+  error: (message: string, error?: unknown) => {
+    console.error(`[ERROR] ${message}`);
+    if (error) console.error(error);
+  },
+  debug: (message: string) => console.log(`[DEBUG] ${message}`),
+};
 
 export class StoryExecutor {
   private readonly client: Anthropic;
@@ -81,7 +91,6 @@ export class StoryExecutor {
 
       const baseSha = this.getLatestCommitSha();
 
-      // ── Pass 1a: Lead Dev — select context ───────────────────────────────
       logger.info(`Story ${storyId} — Pass 1a Lead Dev: selecting context`);
       const repoTree = this.buildRepoTree();
       const contextResult = await this.runLeadDevAgent(
@@ -99,7 +108,6 @@ export class StoryExecutor {
         `Story ${storyId} — Lead Dev selected ${contextResult.filePaths.length} files, approach: ${contextResult.approach}`,
       );
 
-      // ── Pass 1b: Dev Agent — initial implementation ──────────────────────
       logger.info(`Story ${storyId} — Pass 1b Dev Agent: initial implementation`);
       const pass1 = await this.runDevAgentPass(
         storyId,
@@ -117,7 +125,6 @@ export class StoryExecutor {
         `Story ${storyId} — Dev Agent Pass 1: ${pass1.files.length} files, "${pass1.summary}"`,
       );
 
-      // ── Pass 2: Dev Agent — refinement ───────────────────────────────────
       logger.info(`Story ${storyId} — Pass 2 Dev Agent: refinement`);
       const pass1OutputJson = JSON.stringify(
         { files: pass1.files, summary: pass1.summary },
@@ -140,16 +147,13 @@ export class StoryExecutor {
         `Story ${storyId} — Dev Agent Pass 2: ${pass2.files.length} files refined`,
       );
 
-      // Use Pass 2 output if non-empty, else fall back to Pass 1
       const finalFiles = pass2.files.length > 0 ? pass2.files : pass1.files;
       const finalSummary = pass2.files.length > 0 ? pass2.summary : pass1.summary;
 
-      // Write files to disk — runner owns this, not the agent
       for (const file of finalFiles) {
         this.writeFile(storyId, file.path, file.content);
       }
 
-      // ── Pass 3: Code Reviewer ─────────────────────────────────────────────
       logger.info(`Story ${storyId} — Pass 3: Code Review`);
       const review = await this.runCodeReviewer(
         storyId,
@@ -169,7 +173,6 @@ export class StoryExecutor {
       const wroteCode = finalFiles.length > 0;
 
       if (wroteCode) {
-        // Always commit — per Prime Directive #2: never lose code
         let commitPrefix = 'feat';
         if (review.verdict === 'REVISION_NEEDED') {
           commitPrefix = review.severity === 'high' ? '[ANDON]' : '[FLAG]';
@@ -182,7 +185,6 @@ export class StoryExecutor {
         logger.warn(`Story ${storyId} — Dev Agent produced no files (wroteCode=false)`);
       }
 
-      // Build escalation package if REVISION_NEEDED — all 3 pass versions for Lead + Architect
       if (review.verdict === 'REVISION_NEEDED') {
         this.logEscalation(storyId, storyTitle, review.notes, review.severity, pass1, pass2, finalFiles, finalSummary);
       }
@@ -219,8 +221,6 @@ export class StoryExecutor {
       };
     }
   }
-
-  // ── Lead Dev Agent ────────────────────────────────────────────────────────
 
   private async runLeadDevAgent(
     title: string,
@@ -266,8 +266,6 @@ Max 15 files. Paths relative to repository root.`;
       };
     }
   }
-
-  // ── Dev Agent — single-pass structured output ─────────────────────────────
 
   private async runDevAgentPass(
     storyId: string,
@@ -317,7 +315,6 @@ Rules:
     }
 
     if (!isRefinement && contextBlock) {
-      // Pass 1 only — include context files selected by Lead Dev
       userLines.push(
         ``,
         `── Context Files (selected by Lead Developer) ──────────────────────────`,
@@ -327,7 +324,6 @@ Rules:
     }
 
     if (isRefinement && priorOutputJson) {
-      // Pass 2 — send prior output for refinement (no context files to reduce token cost)
       userLines.push(
         ``,
         `── Your Initial Implementation (Pass 1) — Review and refine this ───────`,
@@ -378,8 +374,6 @@ Rules:
       };
     }
   }
-
-  // ── Code Reviewer ─────────────────────────────────────────────────────────
 
   private async runCodeReviewer(
     storyId: string,
@@ -470,8 +464,6 @@ severity rules (only meaningful for REVISION_NEEDED):
     }
   }
 
-  // ── Escalation ────────────────────────────────────────────────────────────
-
   private logEscalation(
     storyId: string,
     title: string,
@@ -516,8 +508,6 @@ severity rules (only meaningful for REVISION_NEEDED):
     }
   }
 
-  // ── File writing ──────────────────────────────────────────────────────────
-
   private writeFile(storyId: string, filePath: string, content: string): void {
     const repoPath = this.config.repoPath;
     const absPath = path.resolve(repoPath, filePath);
@@ -534,26 +524,29 @@ severity rules (only meaningful for REVISION_NEEDED):
     }
   }
 
-  // ── Git operations ────────────────────────────────────────────────────────
-
   private commitAndPush(storyId: string, branchName: string, message: string): void {
     const repoPath = this.config.repoPath;
     const safeMessage = message.replace(/"/g, "'");
     try {
       execSync(`git -C "${repoPath}" add -A`, { stdio: 'pipe' });
       execSync(`git -C "${repoPath}" commit -m "${safeMessage}"`, { stdio: 'pipe' });
-      execSync(`git -C "${repoPath}" push origin ${branchName}`, {
+      try {
+        execSync(`git -C "${repoPath}" pull --rebase origin ${branchName}`, {
+          stdio: 'pipe',
+          timeout: 30_000,
+        });
+      } catch {
+        // Remote branch doesn't exist yet
+      }
+      execSync(`git -C "${repoPath}" push -u origin ${branchName}`, {
         stdio: 'pipe',
         timeout: 60_000,
       });
       logger.info(`Story ${storyId} — committed and pushed ${branchName}`);
     } catch (err) {
-      // Per Prime Directive #2 — never lose code. Files are on disk; surface the failure.
       throw new Error(`Git commit/push failed for story ${storyId}: ${err}`);
     }
   }
-
-  // ── Repo setup ────────────────────────────────────────────────────────────
 
   private ensureRepo(): void {
     if (fs.existsSync(path.join(this.config.repoPath, '.git'))) return;
@@ -589,8 +582,13 @@ severity rules (only meaningful for REVISION_NEEDED):
       try {
         execSync(`git -C "${repoPath}" checkout -b ${branchName}`, { stdio: 'pipe' });
       } catch {
-        execSync(`git -C "${repoPath}" checkout ${branchName}`, { stdio: 'pipe' });
-        execSync(`git -C "${repoPath}" reset --hard origin/${target}`, { stdio: 'pipe' });
+        try {
+          execSync(`git -C "${repoPath}" checkout ${branchName}`, { stdio: 'pipe' });
+          execSync(`git -C "${repoPath}" reset --hard origin/${target}`, { stdio: 'pipe' });
+        } catch {
+          try { execSync(`git -C "${repoPath}" branch -D ${branchName}`, { stdio: 'pipe' }); } catch { /* ignore */ }
+          execSync(`git -C "${repoPath}" checkout -b ${branchName}`, { stdio: 'pipe' });
+        }
       }
     } catch (err) {
       throw new Error(`Branch setup failed for ${branchName}: ${err}`);
@@ -607,8 +605,6 @@ severity rules (only meaningful for REVISION_NEEDED):
       return 'unknown';
     }
   }
-
-  // ── Repo tree ─────────────────────────────────────────────────────────────
 
   private buildRepoTree(): string {
     const repoPath = this.config.repoPath;
@@ -643,15 +639,13 @@ severity rules (only meaningful for REVISION_NEEDED):
     return lines.join('\n');
   }
 
-  // ── Context loading ───────────────────────────────────────────────────────
-
   private loadContextFiles(filePaths: string[]): string {
     const repoPath = this.config.repoPath;
     const blocks: string[] = [];
 
     for (const filePath of filePaths) {
       const absPath = path.resolve(repoPath, filePath);
-      if (!absPath.startsWith(path.resolve(repoPath))) continue; // path traversal guard
+      if (!absPath.startsWith(path.resolve(repoPath))) continue;
       if (!fs.existsSync(absPath)) {
         blocks.push(`=== ${filePath} ===\n(file not found)`);
         continue;
@@ -670,18 +664,17 @@ severity rules (only meaningful for REVISION_NEEDED):
     return blocks.join('\n\n');
   }
 
-  // ── Cost estimation ───────────────────────────────────────────────────────
-
   private estimateCost(inputTokens: number, outputTokens: number): number {
     return (inputTokens * COST_PER_M_INPUT + outputTokens * COST_PER_M_OUTPUT) / 1_000_000;
   }
 }
 
 /**
- * Fetch story details from ADO and return title, description, and acceptance criteria.
+ * Fetch story details from ADO adapter.
+ * Exported as a standalone utility function for RunDispatcher.
  */
 export async function fetchStoryDetails(
-  adoAdapter: AzureDevOpsAdapter | null,
+  adoAdapter: any,
   adoWorkItemId: number | undefined,
   storyId: string,
 ): Promise<{ title: string; description: string; acceptanceCriteria: string }> {
