@@ -1,18 +1,17 @@
 {
   "name": "@canonical/cwes",
   "version": "0.1.0",
-  "description": "Canonical Work Execution Sessions — containerized story execution engine",
-  "main": "src/index.ts",
-  "types": "src/index.ts",
+  "description": "Containerized Work Execution Sessions — execution engine for Synaptic parallel runner",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc",
-    "typecheck": "tsc --noEmit"
+    "clean": "rimraf dist"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.32.1"
+    "@anthropic-ai/sdk": "^0.39.0"
   },
   "devDependencies": {
-    "@types/node": "^20.10.5",
-    "typescript": "^5.3.3"
+    "typescript": "^5.0.0"
   }
 }

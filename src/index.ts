@@ -1,14 +1,11 @@
 /**
- * @canonical/cwes
+ * @canonical/cwes — Containerized Work Execution Sessions
  *
- * Canonical Work Execution Sessions — the story execution engine.
- *
- * Phase 0 scaffold: package structure established.
- * Phase 1 (Story 857): StoryExecutor will be moved here from App/backend/src/execution/
- * and CwesClientService will provide the integration layer.
- *
- * Usage (after Phase 1):
- *   import { StoryExecutor, CwesExecutionConfig } from '@canonical/cwes';
+ * Public API surface for the CWES execution engine.
+ * Synaptic's RunDispatcher consumes this package via CwesClientService.
  */
 
-export type { RunStatus, StoryExecutionResult, CwesExecutionConfig } from './types';
+export { StoryExecutor } from './executor/story-executor';
+export type { StoryExecutorConfig, StoryExecutionOutcome } from './executor/story-executor';
+export { fetchStoryDetails } from './executor/story-executor';
+export type { CwesStoryItem, CwesRunContext } from './types';
