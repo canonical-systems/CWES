@@ -2,32 +2,28 @@ FROM node:20-alpine
 
 WORKDIR /app
 
-# Install Rust/Cargo when CARGO_CHECK_ENABLED build-time flag is set.
-# Usage: docker build --build-arg INSTALL_CARGO=true ...
-ARG INSTALL_CARGO=false
-RUN if [ "$INSTALL_CARGO" = "true" ]; then \
-      apk add --no-cache rust cargo; \
-    fi
+# Install Rust and cargo for the cargo check feedback loop (Pass 2b)
+RUN apk add --no-cache rust cargo
 
-# Copy package files first for better layer caching
+# Set CARGO_HOME to a writable temp directory (avoids permission issues)
+ENV CARGO_HOME=/tmp/cargo-home
+
+# Copy package manifests first for better layer caching
 COPY package.json package-lock.json* ./
 
 RUN npm ci --omit=dev
 
-# Copy source and compiled output
+# Copy source and build configuration
 COPY tsconfig.json ./
 COPY src/ ./src/
 
-# Build TypeScript
+# Compile TypeScript
 RUN npm run build
 
-# Runtime environment defaults
+# Runtime defaults
 ENV PORT=3001
 ENV NODE_ENV=production
-# CARGO_CHECK_ENABLED defaults to false (opt-in)
-ENV CARGO_CHECK_ENABLED=false
-# Default CARGO_HOME for container builds
-ENV CARGO_HOME=/tmp/cargo-home
+# CARGO_CHECK_ENABLED is intentionally not set here — opt-in via runtime env
 
 EXPOSE 3001
 

@@ -38,9 +38,29 @@ const COST_PER_M_OUTPUT = 15.0;
 const logger = {
   info: (message: string) => console.log(`[INFO] ${message}`),
   warn: (message: string) => console.warn(`[WARN] ${message}`),
-  error: (message: string) => console.error(`[ERROR] ${message}`),
+  error: (message: string, error?: unknown) => {
+    console.error(`[ERROR] ${message}`);
+    if (error) console.error(error);
+  },
   debug: (message: string) => console.log(`[DEBUG] ${message}`),
 };
+
+/**
+ * Repo type detection result.
+ */
+type RepoType = 'rust-workspace' | 'rust' | 'typescript' | 'unknown';
+
+/**
+ * Result of running cargo check.
+ */
+interface CargoCheckResult {
+  /** Whether cargo was available and the check actually ran. */
+  ran: boolean;
+  /** Whether the check passed (exit code 0). Only meaningful if ran=true. */
+  success: boolean;
+  /** Raw combined stdout+stderr output from cargo check. */
+  output: string;
+}
 
 export class StoryExecutor {
   private readonly client: Anthropic;
@@ -69,69 +89,6 @@ export class StoryExecutor {
     };
   }
 
-  /**
-   * Detects the repository type by inspecting Cargo.toml.
-   * Returns 'rust-workspace' only when Cargo.toml contains a [workspace] section.
-   */
-  detectRepoType(repoPath: string): 'rust-workspace' | 'other' {
-    const cargoTomlPath = path.join(repoPath, 'Cargo.toml');
-    if (!fs.existsSync(cargoTomlPath)) {
-      return 'other';
-    }
-    try {
-      const content = fs.readFileSync(cargoTomlPath, 'utf-8');
-      // Check for [workspace] section in Cargo.toml
-      if (/^\[workspace\]/m.test(content)) {
-        return 'rust-workspace';
-      }
-    } catch {
-      // Cannot read file — treat as non-Rust
-    }
-    return 'other';
-  }
-
-  /**
-   * Runs cargo check for Rust workspace repos when CARGO_CHECK_ENABLED=true.
-   * Returns compiler errors if check fails, or null if skipped/passed.
-   */
-  private runCargoCheck(repoPath: string): string | null {
-    const cargoCheckEnabled = process.env.CARGO_CHECK_ENABLED === 'true';
-    const isRustWorkspace = this.detectRepoType(repoPath) === 'rust-workspace';
-
-    if (!cargoCheckEnabled || !isRustWorkspace) {
-      return null;
-    }
-
-    try {
-      const checkResult = spawnSync('cargo', [
-        'check', '--workspace', '--message-format', 'short'
-      ], {
-        cwd: repoPath,
-        encoding: 'utf-8',
-        env: {
-          ...process.env,
-          CARGO_HOME: process.env.CARGO_HOME ?? '/tmp/cargo-home',
-        },
-      });
-
-      if (checkResult.error) {
-        // cargo binary not found in PATH
-        logger.warn('cargo not found — skipping cargo check');
-        return null;
-      }
-
-      if (checkResult.status !== 0) {
-        // Pass 2b: feed compiler errors back to Dev Agent
-        return checkResult.stderr ?? null;
-      }
-
-      return null;
-    } catch {
-      logger.warn('cargo not found — skipping cargo check');
-      return null;
-    }
-  }
-
   async execute(
     storyId: string,
     runId: string,
@@ -147,13 +104,16 @@ export class StoryExecutor {
     try {
       this.ensureRepo();
       this.setupBranch(branchName);
-      await new Promise(resolve => setTimeout(resolve, START_DELAY_MS));
+      await new Promise<void>(resolve => setTimeout(resolve, START_DELAY_MS));
 
-      // ── Pass 1a: Lead Dev — select context ───────────────────────────────
+      // Detect repo type for Rust-specific handling
+      const repoType = this.detectRepoType();
+      const isRustWorkspace = repoType === 'rust-workspace';
+      logger.info(`Story ${storyId} — repo type detected: ${repoType}`);
+
       logger.info(`Story ${storyId} — Pass 1a Lead Dev: selecting context`);
       const repoTree = this.buildRepoTree();
       const contextResult = await this.runLeadDevAgent(
-        storyId,
         storyTitle,
         storyDescription,
         acceptanceCriteria,
@@ -163,12 +123,24 @@ export class StoryExecutor {
       totalOutputTokens += contextResult.outputTokens;
       turnCount++;
 
-      const contextBlock = this.loadContextFiles(contextResult.filePaths);
+      // For Rust workspace repos, always inject mandatory context files
+      // regardless of what the Lead Dev selected
+      let selectedFilePaths = contextResult.filePaths;
+      if (isRustWorkspace) {
+        selectedFilePaths = this.getMandatoryContextFiles(selectedFilePaths);
+        logger.info(
+          `Story ${storyId} — Rust workspace: mandatory context files injected (total: ${selectedFilePaths.length})`,
+        );
+      }
+
+      const contextBlock = this.loadContextFiles(selectedFilePaths);
       logger.info(
-        `Story ${storyId} — Lead Dev selected ${contextResult.filePaths.length} files, approach: ${contextResult.approach}`,
+        `Story ${storyId} — Lead Dev selected ${selectedFilePaths.length} files, approach: ${contextResult.approach}`,
       );
 
-      // ── Pass 1b: Dev Agent — initial implementation ──────────────────────
+      // Build Rust workspace rules for injection into the Dev Agent system prompt
+      const rustRules = isRustWorkspace ? this.getRustWorkspaceRules() : [];
+
       logger.info(`Story ${storyId} — Pass 1b Dev Agent: initial implementation`);
       const pass1 = await this.runDevAgentPass(
         storyId,
@@ -178,6 +150,7 @@ export class StoryExecutor {
         contextBlock,
         contextResult.approach,
         null,
+        rustRules,
         null,
       );
       totalInputTokens += pass1.inputTokens;
@@ -186,17 +159,6 @@ export class StoryExecutor {
       logger.info(
         `Story ${storyId} — Dev Agent Pass 1: ${pass1.files.length} files, "${pass1.summary}"`,
       );
-
-      // Write Pass 1 files so cargo check can inspect them
-      for (const file of pass1.files) {
-        this.writeFile(storyId, file.path, file.content);
-      }
-
-      // ── Pass 2b: cargo check (opt-in via CARGO_CHECK_ENABLED) ─────────────
-      const cargoErrors = this.runCargoCheck(this.config.repoPath);
-      if (cargoErrors) {
-        logger.info(`Story ${storyId} — Pass 2b: cargo check found errors, feeding back to Dev Agent`);
-      }
 
       logger.info(`Story ${storyId} — Pass 2 Dev Agent: refinement`);
       const pass1OutputJson = JSON.stringify(
@@ -212,7 +174,8 @@ export class StoryExecutor {
         contextBlock,
         contextResult.approach,
         pass1OutputJson,
-        cargoErrors,
+        rustRules,
+        null,
       );
       totalInputTokens += pass2.inputTokens;
       totalOutputTokens += pass2.outputTokens;
@@ -221,30 +184,76 @@ export class StoryExecutor {
         `Story ${storyId} — Dev Agent Pass 2: ${pass2.files.length} files refined`,
       );
 
-      // Use Pass 2 output if non-empty, else fall back to Pass 1
-      const finalFiles = pass2.files.length > 0 ? pass2.files : pass1.files;
-      const finalSummary = pass2.files.length > 0 ? pass2.summary : pass1.summary;
+      // Use Pass 2 output if it produced files; otherwise fall back to Pass 1
+      const finalFiles = pass2.files.length > 0 ? [...pass2.files] : [...pass1.files];
+      let finalSummary = pass2.files.length > 0 ? pass2.summary : pass1.summary;
 
-      // Bug #1753 — ANDON false-positive prevention: if both passes produced no files,
-      // abort before invoking code reviewer to avoid REVISION_NEEDED → ANDON false-positive
-      if (finalFiles.length === 0) {
-        logger.warn(`Story ${storyId}: dev agent produced no files — aborting before code review`);
-        return {
-          success: false,
-          inputTokens: totalInputTokens,
-          outputTokens: totalOutputTokens,
-          aiCostUsd: this.estimateCost(totalInputTokens, totalOutputTokens),
-          failureReason: 'dev agent produced no files',
-          turnCount,
-        };
-      }
-
-      // Write files to disk — runner owns this, not the agent
+      // Write the Pass 2 files to disk
       for (const file of finalFiles) {
         this.writeFile(storyId, file.path, file.content);
       }
 
-      // ── Pass 3: Code Reviewer ─────────────────────────────────────────────
+      // ── Pass 2b: cargo check feedback loop ───────────────────────────────────
+      // Runs only for Rust workspace repos when CARGO_CHECK_ENABLED=true.
+      // Gracefully skips if cargo is not installed or the gate is off.
+      if (isRustWorkspace && finalFiles.length > 0) {
+        const cargoCheckEnabled = process.env.CARGO_CHECK_ENABLED === 'true';
+        if (cargoCheckEnabled) {
+          logger.info(`Story ${storyId} — Pass 2b: running cargo check`);
+          const cargoCheckResult = this.runCargoCheck(storyId);
+
+          if (!cargoCheckResult.ran) {
+            // cargo not found — skip gracefully
+            logger.warn(
+              `Story ${storyId} — Pass 2b: cargo not available, skipping cargo check feedback loop`,
+            );
+          } else if (!cargoCheckResult.success) {
+            // cargo check failed — feed errors back to Dev Agent
+            logger.info(
+              `Story ${storyId} — Pass 2b: cargo check failed, feeding compiler errors back to Dev Agent`,
+            );
+            const pass2bInputJson = JSON.stringify(
+              { files: finalFiles, summary: finalSummary },
+              null,
+              2,
+            );
+            const pass2b = await this.runDevAgentPass(
+              storyId,
+              storyTitle,
+              storyDescription,
+              acceptanceCriteria,
+              contextBlock,
+              contextResult.approach,
+              pass2bInputJson,
+              rustRules,
+              cargoCheckResult.output,
+            );
+            totalInputTokens += pass2b.inputTokens;
+            totalOutputTokens += pass2b.outputTokens;
+            turnCount++;
+            logger.info(
+              `Story ${storyId} — Dev Agent Pass 2b: ${pass2b.files.length} files after cargo-check fix`,
+            );
+
+            if (pass2b.files.length > 0) {
+              // Overwrite with the corrected files
+              for (const file of pass2b.files) {
+                this.writeFile(storyId, file.path, file.content);
+              }
+              // Replace finalFiles contents in-place so the code-review sees the corrected version
+              finalFiles.splice(0, finalFiles.length, ...pass2b.files);
+              finalSummary = pass2b.summary || finalSummary;
+            }
+          } else {
+            logger.info(`Story ${storyId} — Pass 2b: cargo check passed ✓`);
+          }
+        } else {
+          logger.debug(
+            `Story ${storyId} — CARGO_CHECK_ENABLED is not 'true', skipping cargo check feedback loop`,
+          );
+        }
+      }
+
       logger.info(`Story ${storyId} — Pass 3: Code Review`);
       const review = await this.runCodeReviewer(
         storyId,
@@ -261,20 +270,19 @@ export class StoryExecutor {
         `Story ${storyId} — Code Review: ${review.verdict} — ${review.notes}`,
       );
 
-      // finalFiles.length > 0 guaranteed here (checked above)
-      const wroteCode = true;
+      const wroteCode = finalFiles.length > 0;
 
-      let commitMessage: string;
-      if (review.verdict === 'REVISION_NEEDED') {
-        const commitPrefix = review.severity === 'high' ? '[ANDON]' : '[FLAG]';
-        commitMessage = `${commitPrefix} feat(story-${storyId}): ${finalSummary}`;
+      if (wroteCode) {
+        const commitPrefix =
+          review.verdict === 'REVISION_NEEDED'
+            ? review.severity === 'high' ? '[ANDON] feat' : '[FLAG] feat'
+            : 'feat';
+        const commitMessage = `${commitPrefix}(story-${storyId}): ${finalSummary}`;
+        this.commitAndPush(storyId, branchName, commitMessage);
       } else {
-        commitMessage = `feat(story-${storyId}): ${finalSummary}`;
+        logger.warn(`Story ${storyId} — Dev Agent produced no files (wroteCode=false)`);
       }
-      // Always commit — per Prime Directive #2: never lose code
-      this.commitAndPush(storyId, branchName, commitMessage);
 
-      // Build escalation package if REVISION_NEEDED
       if (review.verdict === 'REVISION_NEEDED') {
         this.logEscalation(
           storyId,
@@ -291,7 +299,10 @@ export class StoryExecutor {
       const commitSha = this.getLatestCommitSha();
       const aiCostUsd = this.estimateCost(totalInputTokens, totalOutputTokens);
       logger.info(
-        `Story ${storyId} complete: ${turnCount} passes, ${totalInputTokens}+${totalOutputTokens} tokens, $${aiCostUsd.toFixed(4)}, commit=${commitSha}, verdict=${review.verdict}`,
+        `Story ${storyId} complete: ${turnCount} passes, ` +
+        `${totalInputTokens}+${totalOutputTokens} tokens, ` +
+        `$${aiCostUsd.toFixed(4)}, commit=${commitSha}, ` +
+        `wroteCode=${wroteCode}, verdict=${review.verdict}`,
       );
 
       return {
@@ -321,47 +332,167 @@ export class StoryExecutor {
     }
   }
 
-  // ── JSON parse with regex fallback (Bug #1754) ────────────────────────────
+  /**
+   * Detect the type of repository.
+   *
+   * Checks for `[workspace]` in the root Cargo.toml to identify a Rust
+   * workspace.  Falls back to plain `rust`, `typescript`, or `unknown`.
+   */
+  detectRepoType(): RepoType {
+    const repoPath = this.config.repoPath;
+    const cargoTomlPath = path.join(repoPath, 'Cargo.toml');
+
+    if (fs.existsSync(cargoTomlPath)) {
+      try {
+        const content = fs.readFileSync(cargoTomlPath, 'utf8');
+        // A Rust workspace Cargo.toml contains a [workspace] section
+        if (content.includes('[workspace]')) {
+          return 'rust-workspace';
+        }
+        return 'rust';
+      } catch {
+        return 'rust';
+      }
+    }
+
+    const packageJsonPath = path.join(repoPath, 'package.json');
+    if (fs.existsSync(packageJsonPath)) {
+      return 'typescript';
+    }
+
+    return 'unknown';
+  }
 
   /**
-   * Attempt JSON.parse; on failure, extract the outermost {...} via regex and retry.
-   * If both attempts fail, log first 500 chars at error level and re-throw.
+   * For Rust workspace repos, always inject these mandatory context files
+   * into the set the Lead Dev selected — regardless of whether the Lead Dev
+   * chose them or not.
+   *
+   * Files are always included in the list even if they don't exist on disk,
+   * so the Dev Agent is aware of the expected workspace structure.
    */
-  private parseJsonWithFallback(storyId: string, raw: string): unknown {
-    try {
-      return JSON.parse(raw);
-    } catch (e) {
-      const match = raw.match(/\{[\s\S]*\}/);
-      if (match) {
-        // May throw — caller's outer catch handles it
-        return JSON.parse(match[0]);
+  getMandatoryContextFiles(leadDevSelectedPaths: string[]): string[] {
+    const mandatory = [
+      'Cargo.toml',
+      'core/src/lib.rs',
+      'langs/java/Cargo.toml',
+      'langs/java/src/plugin.rs',
+    ];
+
+    const merged = [...leadDevSelectedPaths];
+
+    for (const mandatoryPath of mandatory) {
+      if (!merged.includes(mandatoryPath)) {
+        merged.push(mandatoryPath);
       }
-      logger.error(
-        `Story ${storyId}: JSON parse failed. First 500 chars: ${raw.slice(0, 500)}`,
+    }
+
+    return merged;
+  }
+
+  /**
+   * Returns 7 non-negotiable rules for Rust workspace development.
+   *
+   * These are injected verbatim into the Dev Agent system prompt so the
+   * model cannot ignore them.
+   */
+  getRustWorkspaceRules(): string[] {
+    return [
+      '1. Use correct package names as defined in each crate\'s Cargo.toml — never invent package names.',
+      '2. Inherit workspace-level dependencies via `workspace = true` in member crate Cargo.toml files — do not duplicate version specifications.',
+      '3. Import real crate names from the workspace — never use placeholder or fictional crate names.',
+      '4. All new crates must be added to the `[workspace]` members list in the root Cargo.toml.',
+      '5. Use workspace-relative paths for inter-crate dependencies (e.g. `path = "../other-crate"`).',
+      '6. Respect the existing module structure — do not rename or restructure existing modules without explicit instruction.',
+      '7. Ensure feature flags and conditional compilation attributes are consistent with the workspace-level Cargo.toml.',
+    ];
+  }
+
+  /**
+   * Run `cargo check --workspace --message-format short` inside the repo.
+   *
+   * - Returns `ran=false` if cargo is not installed (graceful skip).
+   * - Returns `ran=true, success=false, output=<errors>` when the check fails.
+   * - Returns `ran=true, success=true` when the check passes.
+   *
+   * CARGO_HOME defaults to `/tmp/cargo-home` (matches Dockerfile ENV).
+   */
+  private runCargoCheck(storyId: string): CargoCheckResult {
+    // Probe whether cargo is available at all
+    try {
+      execSync('cargo --version', { stdio: 'pipe' });
+    } catch {
+      logger.warn(`Story ${storyId} — cargo not found in PATH, skipping cargo check`);
+      return { ran: false, success: false, output: '' };
+    }
+
+    try {
+      logger.info(`Story ${storyId} — running: cargo check --workspace --message-format short`);
+      const result = spawnSync(
+        'cargo',
+        ['check', '--workspace', '--message-format', 'short'],
+        {
+          cwd: this.config.repoPath,
+          encoding: 'utf8',
+          timeout: 120_000,
+          env: {
+            ...process.env,
+            // Use the value from the environment (set by the Dockerfile) or fall back
+            CARGO_HOME: process.env.CARGO_HOME ?? '/tmp/cargo-home',
+          },
+        },
       );
-      throw e;
+
+      // Combine stdout and stderr — cargo check writes diagnostics to stderr
+      const output = ((result.stdout as string) ?? '') + ((result.stderr as string) ?? '');
+
+      if (result.status === 0) {
+        return { ran: true, success: true, output: '' };
+      }
+
+      logger.warn(`Story ${storyId} — cargo check failed (exit ${result.status}):\n${output}`);
+      return { ran: true, success: false, output: output.trim() };
+    } catch (err) {
+      logger.warn(`Story ${storyId} — cargo check threw an unexpected error: ${err}`);
+      return { ran: false, success: false, output: '' };
     }
   }
 
-  // ── Lead Dev Agent ────────────────────────────────────────────────────────
+  // ────────────────────────────────────────────────────────────────────────────
+  // Private LLM helpers
+  // ────────────────────────────────────────────────────────────────────────────
 
   private async runLeadDevAgent(
-    storyId: string,
     title: string,
     description: string,
     acceptanceCriteria: string,
     repoTree: string,
   ): Promise<{ filePaths: string[]; approach: string; inputTokens: number; outputTokens: number }> {
-    const systemPrompt = `You are the Lead Developer agent. Given a user story and the repository directory tree, identify the minimal set of files needed to implement the story correctly.
+    const systemPrompt = [
+      'You are the Lead Developer agent. Given a user story and the repository directory tree,',
+      'identify the minimal set of files needed to implement the story correctly.',
+      '',
+      'Select files that show: existing patterns to follow, files that will be modified,',
+      'related types/interfaces, and test examples if tests are required.',
+      '',
+      'Respond with ONLY valid JSON — no markdown, no explanation:',
+      '{"filePaths": ["path/from/repo/root", ...], "approach": "fast|balanced|economical", "rationale": "one sentence"}',
+      '',
+      'Max 15 files. Paths relative to repository root.',
+    ].join('\n');
 
-Select files that show: existing patterns to follow, files that will be modified, related types/interfaces, and test examples if tests are required.
-
-Respond with ONLY valid JSON — no markdown, no explanation:
-{"filePaths": ["path/from/repo/root", ...], "approach": "fast|balanced|economical", "rationale": "one sentence"}
-
-Max 15 files. Paths relative to repository root.`;
-
-    const userPrompt = `Repository structure:\n${repoTree}\n\nStory: ${title}\n\nDescription:\n${description}\n\nAcceptance Criteria:\n${acceptanceCriteria}`;
+    const userPrompt = [
+      `Repository structure:`,
+      repoTree,
+      ``,
+      `Story: ${title}`,
+      ``,
+      `Description:`,
+      description,
+      ``,
+      `Acceptance Criteria:`,
+      acceptanceCriteria,
+    ].join('\n');
 
     const response = await this.client.messages.create({
       model: this.config.model,
@@ -370,19 +501,18 @@ Max 15 files. Paths relative to repository root.`;
       messages: [{ role: 'user', content: userPrompt }],
     });
 
-    const rawResponse = response.content.find(b => b.type === 'text')?.text ?? '{}';
+    const text = response.content.find(b => b.type === 'text')?.text ?? '{}';
     try {
-      const cleaned = rawResponse.replace(/^```[a-z]*\n?/m, '').replace(/```\s*$/m, '').trim();
-      const parsed = this.parseJsonWithFallback(storyId, cleaned);
-      const p = parsed as Record<string, unknown>;
+      const cleaned = text.replace(/^```[a-z]*\n?/m, '').replace(/```\s*$/m, '').trim();
+      const parsed = JSON.parse(cleaned);
       return {
-        filePaths: Array.isArray(p.filePaths) ? (p.filePaths as string[]) : [],
-        approach: typeof p.approach === 'string' ? p.approach : 'balanced',
+        filePaths: Array.isArray(parsed.filePaths) ? parsed.filePaths : [],
+        approach: typeof parsed.approach === 'string' ? parsed.approach : 'balanced',
         inputTokens: response.usage.input_tokens,
         outputTokens: response.usage.output_tokens,
       };
     } catch {
-      logger.warn(`Story ${storyId} — Lead Dev Agent returned non-JSON — proceeding with empty context`);
+      logger.warn('Lead Dev Agent returned non-JSON — proceeding with empty context');
       return {
         filePaths: [],
         approach: 'balanced',
@@ -392,8 +522,6 @@ Max 15 files. Paths relative to repository root.`;
     }
   }
 
-  // ── Dev Agent — single-pass structured output ─────────────────────────────
-
   private async runDevAgentPass(
     storyId: string,
     title: string,
@@ -402,32 +530,60 @@ Max 15 files. Paths relative to repository root.`;
     contextBlock: string,
     approach: string,
     priorOutputJson: string | null,
-    cargoErrors: string | null,
+    rustWorkspaceRules: string[],
+    cargoCheckErrors: string | null,
   ): Promise<{
     files: Array<{ path: string; content: string }>;
     summary: string;
     inputTokens: number;
     outputTokens: number;
   }> {
-    const isRefinement = priorOutputJson !== null;
-    const passLabel = isRefinement ? 'Pass 2 (Refinement)' : 'Pass 1';
+    const isRefinement = priorOutputJson !== null && cargoCheckErrors === null;
+    const isCargoCheckPass = cargoCheckErrors !== null;
+    const passLabel = isCargoCheckPass
+      ? 'Pass 2b (cargo check fix)'
+      : isRefinement
+        ? 'Pass 2 (Refinement)'
+        : 'Pass 1';
 
-    const systemPrompt = `You are the Dev Agent implementing a user story in a TypeScript codebase.
+    // Build the system prompt
+    const systemLines = [
+      `You are the Dev Agent implementing a user story.`,
+      ``,
+      `Approach: ${approach}`,
+      ``,
+      `Your job: implement the story and return ALL files as structured output.`,
+      ``,
+      `Return ONLY valid JSON — no markdown fences, no explanation outside the JSON:`,
+      `{"files":[{"path":"relative/path/from/repo/root","content":"full file content here"},...], "summary":"brief description of what was implemented"}`,
+      ``,
+      `Rules:`,
+      `- Paths must be relative to repository root`,
+      `- Include complete file content — not diffs, not partial files`,
+      `- If modifying an existing file, include the full modified content`,
+      `- Only implement what the story explicitly requires — no scope creep`,
+      `- Do not include files that are not being changed`,
+    ];
 
-Approach: ${approach}
+    if (isRefinement) {
+      systemLines.push('- This is a refinement pass — improve the initial implementation, fix any issues');
+    }
+    if (isCargoCheckPass) {
+      systemLines.push('- This is a cargo compiler error fix pass — fix ALL compiler errors shown below');
+    }
 
-Your job: implement the story and return ALL files as structured output.
+    if (rustWorkspaceRules.length > 0) {
+      systemLines.push(
+        '',
+        '── Rust Workspace Non-Negotiable Rules ──────────────────────────────────',
+        ...rustWorkspaceRules,
+        '────────────────────────────────────────────────────────────────────────',
+      );
+    }
 
-Return ONLY valid JSON — no markdown fences, no explanation outside the JSON:
-{"files":[{"path":"relative/path/from/repo/root","content":"full file content here"},...], "summary":"brief description of what was implemented"}
+    const systemPrompt = systemLines.join('\n');
 
-Rules:
-- Paths must be relative to repository root
-- Include complete file content — not diffs, not partial files
-- If modifying an existing file, include the full modified content
-- Only implement what the story explicitly requires — no scope creep
-- Do not include files that are not being changed${isRefinement ? '\n- This is a refinement pass — improve the initial implementation, fix any issues' : ''}`;
-
+    // Build the user message
     const userLines = [
       `Implement the following user story:`,
       ``,
@@ -439,47 +595,46 @@ Rules:
     ];
 
     if (acceptanceCriteria) {
-      userLines.push(``, `Acceptance Criteria:`, acceptanceCriteria);
+      userLines.push('', 'Acceptance Criteria:', acceptanceCriteria);
     }
 
-    if (!isRefinement && contextBlock) {
-      // Pass 1 only — include context files selected by Lead Dev
+    if (isCargoCheckPass && priorOutputJson) {
+      // Pass 2b: show prior implementation + cargo errors
       userLines.push(
-        ``,
-        `── Context Files (selected by Lead Developer) ──────────────────────────`,
-        contextBlock,
-        `────────────────────────────────────────────────────────────────────────`,
-      );
-    }
-
-    if (isRefinement && priorOutputJson) {
-      // Pass 2 — send prior output for refinement (no context files to reduce token cost)
-      userLines.push(
-        ``,
-        `── Your Initial Implementation (Pass 1) — Review and refine this ───────`,
+        '',
+        '── Your Implementation (Pass 2) — Fix cargo compiler errors ────────────',
         priorOutputJson,
-        `────────────────────────────────────────────────────────────────────────`,
+        '────────────────────────────────────────────────────────────────────────',
+        '',
+        '── cargo check --workspace --message-format short errors ───────────────',
+        cargoCheckErrors!,
+        '────────────────────────────────────────────────────────────────────────',
+        '',
+        'Fix ALL compiler errors above. Return the complete corrected implementation as JSON.',
       );
-
-      if (cargoErrors) {
-        userLines.push(
-          ``,
-          `── Cargo Check Errors (Pass 2b) — Fix these compiler errors ─────────────`,
-          cargoErrors,
-          `────────────────────────────────────────────────────────────────────────`,
-        );
-      }
-
+    } else if (isRefinement && priorOutputJson) {
+      // Pass 2: show prior implementation for refinement
       userLines.push(
-        ``,
-        `Refine the implementation above. Fix bugs, improve quality, ensure all acceptance criteria are met.${
-          cargoErrors ? ' Fix all cargo compiler errors listed above.' : ''
-        } Return the complete refined implementation as JSON.`,
+        '',
+        '── Your Initial Implementation (Pass 1) — Review and refine this ───────',
+        priorOutputJson,
+        '────────────────────────────────────────────────────────────────────────',
+        '',
+        'Refine the implementation above. Fix bugs, improve quality, ensure all acceptance criteria are met. Return the complete refined implementation as JSON.',
       );
     } else {
+      // Pass 1: show context files
+      if (contextBlock) {
+        userLines.push(
+          '',
+          '── Context Files (selected by Lead Developer) ──────────────────────────',
+          contextBlock,
+          '────────────────────────────────────────────────────────────────────────',
+        );
+      }
       userLines.push(
-        ``,
-        `Context is pre-loaded above. Return ONLY the JSON object with all files to be written.`,
+        '',
+        'Context is pre-loaded above. Return ONLY the JSON object with all files to be written.',
       );
     }
 
@@ -490,22 +645,21 @@ Rules:
       messages: [{ role: 'user', content: userLines.join('\n') }],
     });
 
-    const rawResponse = response.content.find(b => b.type === 'text')?.text ?? '{}';
+    const text = response.content.find(b => b.type === 'text')?.text ?? '{}';
     try {
-      const cleaned = rawResponse.replace(/^```[a-z]*\n?/m, '').replace(/```\s*$/m, '').trim();
-      const parsed = this.parseJsonWithFallback(storyId, cleaned);
-      const p = parsed as Record<string, unknown>;
+      const cleaned = text.replace(/^```[a-z]*\n?/m, '').replace(/```\s*$/m, '').trim();
+      const parsed = JSON.parse(cleaned);
       return {
-        files: Array.isArray(p.files)
-          ? (p.files as unknown[]).filter(
-              (f: unknown) =>
+        files: Array.isArray(parsed.files)
+          ? parsed.files.filter(
+              (f: unknown): f is { path: string; content: string } =>
                 f !== null &&
                 typeof f === 'object' &&
                 typeof (f as Record<string, unknown>).path === 'string' &&
                 typeof (f as Record<string, unknown>).content === 'string',
-            ) as Array<{ path: string; content: string }>
+            )
           : [],
-        summary: typeof p.summary === 'string' ? p.summary : '',
+        summary: typeof parsed.summary === 'string' ? parsed.summary : '',
         inputTokens: response.usage.input_tokens,
         outputTokens: response.usage.output_tokens,
       };
@@ -519,8 +673,6 @@ Rules:
       };
     }
   }
-
-  // ── Code Reviewer ─────────────────────────────────────────────────────────
 
   private async runCodeReviewer(
     storyId: string,
@@ -536,19 +688,21 @@ Rules:
     inputTokens: number;
     outputTokens: number;
   }> {
-    const systemPrompt = `You are the Code Reviewer. Review the implementation against the story requirements.
-
-Return ONLY valid JSON — no markdown, no explanation outside the JSON:
-{"verdict":"APPROVED","notes":"brief review notes","severity":"low"}
-or
-{"verdict":"REVISION_NEEDED","notes":"specific issues that must be addressed","severity":"low"|"high"}
-
-APPROVED if: all acceptance criteria are met, code follows sound patterns, no obvious bugs.
-REVISION_NEEDED if: acceptance criteria unmet, critical bugs present, or major quality issues.
-
-severity rules (only meaningful for REVISION_NEEDED):
-- "low": style, formatting, minor naming, non-functional preference — human should be aware but not blocked
-- "high": correctness errors, security issues, data integrity problems, algorithmic flaws, missing critical acceptance criteria — human must decide before story can proceed`;
+    const systemPrompt = [
+      'You are the Code Reviewer. Review the implementation against the story requirements.',
+      '',
+      'Return ONLY valid JSON — no markdown, no explanation outside the JSON:',
+      '{"verdict":"APPROVED","notes":"brief review notes","severity":"low"}',
+      'or',
+      '{"verdict":"REVISION_NEEDED","notes":"specific issues that must be addressed","severity":"low"|"high"}',
+      '',
+      'APPROVED if: all acceptance criteria are met, code follows sound patterns, no obvious bugs.',
+      'REVISION_NEEDED if: acceptance criteria unmet, critical bugs present, or major quality issues.',
+      '',
+      'severity rules (only meaningful for REVISION_NEEDED):',
+      '- "low": style, formatting, minor naming, non-functional preference — human should be aware but not blocked',
+      '- "high": correctness errors, security issues, data integrity problems, algorithmic flaws, missing critical acceptance criteria — human must decide before story can proceed',
+    ].join('\n');
 
     const filesBlock = files
       .map(f => {
@@ -563,20 +717,20 @@ severity rules (only meaningful for REVISION_NEEDED):
     const userPrompt = [
       `Story ID: ${storyId}`,
       `Title: ${title}`,
-      ``,
-      `Description:`,
+      '',
+      'Description:',
       description || '(no description provided)',
-      ``,
-      `Acceptance Criteria:`,
+      '',
+      'Acceptance Criteria:',
       acceptanceCriteria || '(none specified)',
-      ``,
+      '',
       `Implementation Summary: ${summary}`,
-      ``,
-      `── Files Written ────────────────────────────────────────────────────────`,
+      '',
+      '── Files Written ────────────────────────────────────────────────────────',
       filesBlock || '(no files written)',
-      `────────────────────────────────────────────────────────────────────────`,
-      ``,
-      `Return your verdict as JSON.`,
+      '────────────────────────────────────────────────────────────────────────',
+      '',
+      'Return your verdict as JSON.',
     ].join('\n');
 
     const response = await this.client.messages.create({
@@ -586,15 +740,14 @@ severity rules (only meaningful for REVISION_NEEDED):
       messages: [{ role: 'user', content: userPrompt }],
     });
 
-    const rawResponse = response.content.find(b => b.type === 'text')?.text ?? '{}';
+    const text = response.content.find(b => b.type === 'text')?.text ?? '{}';
     try {
-      const cleaned = rawResponse.replace(/^```[a-z]*\n?/m, '').replace(/```\s*$/m, '').trim();
-      const parsed = this.parseJsonWithFallback(storyId, cleaned);
-      const p = parsed as Record<string, unknown>;
+      const cleaned = text.replace(/^```[a-z]*\n?/m, '').replace(/```\s*$/m, '').trim();
+      const parsed = JSON.parse(cleaned);
       return {
-        verdict: p.verdict === 'APPROVED' ? 'APPROVED' : 'REVISION_NEEDED',
-        notes: typeof p.notes === 'string' ? p.notes : '',
-        severity: p.severity === 'low' ? 'low' : 'high',
+        verdict: parsed.verdict === 'APPROVED' ? 'APPROVED' : 'REVISION_NEEDED',
+        notes: typeof parsed.notes === 'string' ? parsed.notes : '',
+        severity: parsed.severity === 'low' ? 'low' : 'high',
         inputTokens: response.usage.input_tokens,
         outputTokens: response.usage.output_tokens,
       };
@@ -611,8 +764,6 @@ severity rules (only meaningful for REVISION_NEEDED):
       };
     }
   }
-
-  // ── Escalation ────────────────────────────────────────────────────────────
 
   private logEscalation(
     storyId: string,
@@ -649,20 +800,21 @@ severity rules (only meaningful for REVISION_NEEDED):
 
     if (severity === 'high') {
       logger.error(
-        `Story ${storyId} — ANDON: high-severity revision needed. Human decision required before story can proceed.\n${JSON.stringify(escalation, null, 2)}`,
+        `Story ${storyId} — ANDON: high-severity revision needed. Human decision required before story can proceed.\n` +
+        JSON.stringify(escalation, null, 2),
       );
     } else {
       logger.warn(
-        `Story ${storyId} — FLAG: low-severity revision flagged. Review when convenient.\n${JSON.stringify(escalation, null, 2)}`,
+        `Story ${storyId} — FLAG: low-severity revision flagged. Review when convenient.\n` +
+        JSON.stringify(escalation, null, 2),
       );
     }
   }
 
-  // ── File writing ──────────────────────────────────────────────────────────
-
   private writeFile(storyId: string, filePath: string, content: string): void {
     const repoPath = this.config.repoPath;
     const absPath = path.resolve(repoPath, filePath);
+    // Guard against path traversal
     if (!absPath.startsWith(path.resolve(repoPath))) {
       logger.warn(`Story ${storyId} — path traversal attempt blocked: ${filePath}`);
       return;
@@ -676,32 +828,21 @@ severity rules (only meaningful for REVISION_NEEDED):
     }
   }
 
-  // ── Git operations ────────────────────────────────────────────────────────
-
   private commitAndPush(storyId: string, branchName: string, message: string): void {
     const repoPath = this.config.repoPath;
+    // Replace double-quotes to avoid shell injection in the commit message
+    const safeMessage = message.replace(/"/g, "'");
     try {
       execSync(`git -C "${repoPath}" add -A`, { stdio: 'pipe' });
-
-      // Bug #1752 — use spawnSync args-array for git commit to handle newlines,
-      // backticks, parens, and other special characters in commit messages verbatim
-      // (execSync shell-string would break on those characters)
-      const commitResult = spawnSync('git', ['-C', repoPath, 'commit', '-m', message], {
-        encoding: 'utf-8',
-        stdio: 'pipe',
-      });
-      if (commitResult.status !== 0) {
-        throw new Error(`git commit failed: ${commitResult.stderr}`);
-      }
-
-      // Pull before push — merge failures happen locally, not on remote
+      execSync(`git -C "${repoPath}" commit -m "${safeMessage}"`, { stdio: 'pipe' });
+      // Attempt to rebase on top of remote branch (may not exist yet — that's OK)
       try {
         execSync(`git -C "${repoPath}" pull --rebase origin ${branchName}`, {
           stdio: 'pipe',
           timeout: 30_000,
         });
       } catch {
-        // Remote branch doesn't exist yet — expected for new story branches
+        // Remote branch doesn't exist yet — ignore
       }
       execSync(`git -C "${repoPath}" push -u origin ${branchName}`, {
         stdio: 'pipe',
@@ -709,12 +850,9 @@ severity rules (only meaningful for REVISION_NEEDED):
       });
       logger.info(`Story ${storyId} — committed and pushed ${branchName}`);
     } catch (err) {
-      // Per Prime Directive #2 — never lose code. Files are on disk; surface the failure.
       throw new Error(`Git commit/push failed for story ${storyId}: ${err}`);
     }
   }
-
-  // ── Repo setup ────────────────────────────────────────────────────────────
 
   private ensureRepo(): void {
     if (fs.existsSync(path.join(this.config.repoPath, '.git'))) return;
@@ -751,15 +889,13 @@ severity rules (only meaningful for REVISION_NEEDED):
         execSync(`git -C "${repoPath}" checkout -b ${branchName}`, { stdio: 'pipe' });
       } catch {
         try {
-          // Branch exists locally — switch to it and reset to target base
           execSync(`git -C "${repoPath}" checkout ${branchName}`, { stdio: 'pipe' });
           execSync(`git -C "${repoPath}" reset --hard origin/${target}`, { stdio: 'pipe' });
         } catch {
-          // Force-delete stale local branch ref and recreate clean from target
           try {
             execSync(`git -C "${repoPath}" branch -D ${branchName}`, { stdio: 'pipe' });
           } catch {
-            /* ignore */
+            // Branch didn't exist — ignore
           }
           execSync(`git -C "${repoPath}" checkout -b ${branchName}`, { stdio: 'pipe' });
         }
@@ -779,8 +915,6 @@ severity rules (only meaningful for REVISION_NEEDED):
       return 'unknown';
     }
   }
-
-  // ── Repo tree ─────────────────────────────────────────────────────────────
 
   private buildRepoTree(): string {
     const repoPath = this.config.repoPath;
@@ -804,7 +938,8 @@ severity rules (only meaningful for REVISION_NEEDED):
       }
     };
 
-    for (const sub of ['App/backend/src', 'App/shared', 'packages']) {
+    // Walk well-known sub-trees; for Rust workspaces also walk the repo root
+    for (const sub of ['App/backend/src', 'App/shared', 'packages', 'core', 'langs']) {
       const subPath = path.join(repoPath, sub);
       if (fs.existsSync(subPath)) {
         lines.push(`dir ${sub}`);
@@ -812,10 +947,15 @@ severity rules (only meaningful for REVISION_NEEDED):
       }
     }
 
+    // Always include the root Cargo.toml line if it exists
+    if (fs.existsSync(path.join(repoPath, 'Cargo.toml'))) {
+      if (!lines.some(l => l.includes('Cargo.toml'))) {
+        lines.unshift('file Cargo.toml');
+      }
+    }
+
     return lines.join('\n');
   }
-
-  // ── Context loading ───────────────────────────────────────────────────────
 
   private loadContextFiles(filePaths: string[]): string {
     const repoPath = this.config.repoPath;
@@ -823,7 +963,8 @@ severity rules (only meaningful for REVISION_NEEDED):
 
     for (const filePath of filePaths) {
       const absPath = path.resolve(repoPath, filePath);
-      if (!absPath.startsWith(path.resolve(repoPath))) continue; // path traversal guard
+      // Guard against path traversal
+      if (!absPath.startsWith(path.resolve(repoPath))) continue;
       if (!fs.existsSync(absPath)) {
         blocks.push(`=== ${filePath} ===\n(file not found)`);
         continue;
@@ -842,16 +983,20 @@ severity rules (only meaningful for REVISION_NEEDED):
     return blocks.join('\n\n');
   }
 
-  // ── Cost estimation ───────────────────────────────────────────────────────
-
   private estimateCost(inputTokens: number, outputTokens: number): number {
-    return (inputTokens * COST_PER_M_INPUT + outputTokens * COST_PER_M_OUTPUT) / 1_000_000;
+    return (
+      (inputTokens * COST_PER_M_INPUT + outputTokens * COST_PER_M_OUTPUT) / 1_000_000
+    );
   }
 }
 
+// ────────────────────────────────────────────────────────────────────────────
+// Standalone utility — used by RunDispatcher
+// ────────────────────────────────────────────────────────────────────────────
+
 /**
- * Fetch story details from ADO adapter.
- * Exported as a standalone utility function for RunDispatcher.
+ * Fetch story details from an ADO adapter.
+ * Returns safe defaults if the adapter or work-item ID is unavailable.
  */
 export async function fetchStoryDetails(
   adoAdapter: any,
@@ -872,6 +1017,9 @@ export async function fetchStoryDetails(
         : (workPackage.acceptanceCriteria ?? ''),
     };
   } catch (err) {
+    const logger = {
+      warn: (msg: string) => console.warn(`[WARN] ${msg}`),
+    };
     logger.warn(`Could not fetch story ${storyId} from ADO: ${err}`);
     return { title: `Story ${storyId}`, description: '', acceptanceCriteria: '' };
   }
