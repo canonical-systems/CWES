@@ -38,10 +38,7 @@ const COST_PER_M_OUTPUT = 15.0;
 const logger = {
   info: (message: string) => console.log(`[INFO] ${message}`),
   warn: (message: string) => console.warn(`[WARN] ${message}`),
-  error: (message: string, error?: unknown) => {
-    console.error(`[ERROR] ${message}`);
-    if (error) console.error(error);
-  },
+  error: (message: string) => console.error(`[ERROR] ${message}`),
   debug: (message: string) => console.log(`[DEBUG] ${message}`),
 };
 
@@ -152,11 +149,11 @@ export class StoryExecutor {
       this.setupBranch(branchName);
       await new Promise(resolve => setTimeout(resolve, START_DELAY_MS));
 
-      const baseSha = this.getLatestCommitSha();
-
+      // ── Pass 1a: Lead Dev — select context ───────────────────────────────
       logger.info(`Story ${storyId} — Pass 1a Lead Dev: selecting context`);
       const repoTree = this.buildRepoTree();
       const contextResult = await this.runLeadDevAgent(
+        storyId,
         storyTitle,
         storyDescription,
         acceptanceCriteria,
@@ -171,6 +168,7 @@ export class StoryExecutor {
         `Story ${storyId} — Lead Dev selected ${contextResult.filePaths.length} files, approach: ${contextResult.approach}`,
       );
 
+      // ── Pass 1b: Dev Agent — initial implementation ──────────────────────
       logger.info(`Story ${storyId} — Pass 1b Dev Agent: initial implementation`);
       const pass1 = await this.runDevAgentPass(
         storyId,
@@ -223,13 +221,30 @@ export class StoryExecutor {
         `Story ${storyId} — Dev Agent Pass 2: ${pass2.files.length} files refined`,
       );
 
+      // Use Pass 2 output if non-empty, else fall back to Pass 1
       const finalFiles = pass2.files.length > 0 ? pass2.files : pass1.files;
       const finalSummary = pass2.files.length > 0 ? pass2.summary : pass1.summary;
 
+      // Bug #1753 — ANDON false-positive prevention: if both passes produced no files,
+      // abort before invoking code reviewer to avoid REVISION_NEEDED → ANDON false-positive
+      if (finalFiles.length === 0) {
+        logger.warn(`Story ${storyId}: dev agent produced no files — aborting before code review`);
+        return {
+          success: false,
+          inputTokens: totalInputTokens,
+          outputTokens: totalOutputTokens,
+          aiCostUsd: this.estimateCost(totalInputTokens, totalOutputTokens),
+          failureReason: 'dev agent produced no files',
+          turnCount,
+        };
+      }
+
+      // Write files to disk — runner owns this, not the agent
       for (const file of finalFiles) {
         this.writeFile(storyId, file.path, file.content);
       }
 
+      // ── Pass 3: Code Reviewer ─────────────────────────────────────────────
       logger.info(`Story ${storyId} — Pass 3: Code Review`);
       const review = await this.runCodeReviewer(
         storyId,
@@ -246,29 +261,37 @@ export class StoryExecutor {
         `Story ${storyId} — Code Review: ${review.verdict} — ${review.notes}`,
       );
 
-      const wroteCode = finalFiles.length > 0;
+      // finalFiles.length > 0 guaranteed here (checked above)
+      const wroteCode = true;
 
-      if (wroteCode) {
-        let commitPrefix = 'feat';
-        if (review.verdict === 'REVISION_NEEDED') {
-          commitPrefix = review.severity === 'high' ? '[ANDON]' : '[FLAG]';
-        }
-        const commitMessage = review.verdict === 'REVISION_NEEDED'
-          ? `${commitPrefix} feat(story-${storyId}): ${finalSummary}`
-          : `feat(story-${storyId}): ${finalSummary}`;
-        this.commitAndPush(storyId, branchName, commitMessage);
-      } else {
-        logger.warn(`Story ${storyId} — Dev Agent produced no files (wroteCode=false)`);
-      }
-
+      let commitMessage: string;
       if (review.verdict === 'REVISION_NEEDED') {
-        this.logEscalation(storyId, storyTitle, review.notes, review.severity, pass1, pass2, finalFiles, finalSummary);
+        const commitPrefix = review.severity === 'high' ? '[ANDON]' : '[FLAG]';
+        commitMessage = `${commitPrefix} feat(story-${storyId}): ${finalSummary}`;
+      } else {
+        commitMessage = `feat(story-${storyId}): ${finalSummary}`;
+      }
+      // Always commit — per Prime Directive #2: never lose code
+      this.commitAndPush(storyId, branchName, commitMessage);
+
+      // Build escalation package if REVISION_NEEDED
+      if (review.verdict === 'REVISION_NEEDED') {
+        this.logEscalation(
+          storyId,
+          storyTitle,
+          review.notes,
+          review.severity,
+          pass1,
+          pass2,
+          finalFiles,
+          finalSummary,
+        );
       }
 
       const commitSha = this.getLatestCommitSha();
       const aiCostUsd = this.estimateCost(totalInputTokens, totalOutputTokens);
       logger.info(
-        `Story ${storyId} complete: ${turnCount} passes, ${totalInputTokens}+${totalOutputTokens} tokens, $${aiCostUsd.toFixed(4)}, commit=${commitSha}, wroteCode=${wroteCode}, verdict=${review.verdict}`,
+        `Story ${storyId} complete: ${turnCount} passes, ${totalInputTokens}+${totalOutputTokens} tokens, $${aiCostUsd.toFixed(4)}, commit=${commitSha}, verdict=${review.verdict}`,
       );
 
       return {
@@ -298,7 +321,32 @@ export class StoryExecutor {
     }
   }
 
+  // ── JSON parse with regex fallback (Bug #1754) ────────────────────────────
+
+  /**
+   * Attempt JSON.parse; on failure, extract the outermost {...} via regex and retry.
+   * If both attempts fail, log first 500 chars at error level and re-throw.
+   */
+  private parseJsonWithFallback(storyId: string, raw: string): unknown {
+    try {
+      return JSON.parse(raw);
+    } catch (e) {
+      const match = raw.match(/\{[\s\S]*\}/);
+      if (match) {
+        // May throw — caller's outer catch handles it
+        return JSON.parse(match[0]);
+      }
+      logger.error(
+        `Story ${storyId}: JSON parse failed. First 500 chars: ${raw.slice(0, 500)}`,
+      );
+      throw e;
+    }
+  }
+
+  // ── Lead Dev Agent ────────────────────────────────────────────────────────
+
   private async runLeadDevAgent(
+    storyId: string,
     title: string,
     description: string,
     acceptanceCriteria: string,
@@ -322,18 +370,19 @@ Max 15 files. Paths relative to repository root.`;
       messages: [{ role: 'user', content: userPrompt }],
     });
 
-    const text = response.content.find(b => b.type === 'text')?.text ?? '{}';
+    const rawResponse = response.content.find(b => b.type === 'text')?.text ?? '{}';
     try {
-      const cleaned = text.replace(/^```[a-z]*\n?/m, '').replace(/```\s*$/m, '').trim();
-      const parsed = JSON.parse(cleaned);
+      const cleaned = rawResponse.replace(/^```[a-z]*\n?/m, '').replace(/```\s*$/m, '').trim();
+      const parsed = this.parseJsonWithFallback(storyId, cleaned);
+      const p = parsed as Record<string, unknown>;
       return {
-        filePaths: Array.isArray(parsed.filePaths) ? parsed.filePaths : [],
-        approach: parsed.approach ?? 'balanced',
+        filePaths: Array.isArray(p.filePaths) ? (p.filePaths as string[]) : [],
+        approach: typeof p.approach === 'string' ? p.approach : 'balanced',
         inputTokens: response.usage.input_tokens,
         outputTokens: response.usage.output_tokens,
       };
     } catch {
-      logger.warn('Lead Dev Agent returned non-JSON — proceeding with empty context');
+      logger.warn(`Story ${storyId} — Lead Dev Agent returned non-JSON — proceeding with empty context`);
       return {
         filePaths: [],
         approach: 'balanced',
@@ -342,6 +391,8 @@ Max 15 files. Paths relative to repository root.`;
       };
     }
   }
+
+  // ── Dev Agent — single-pass structured output ─────────────────────────────
 
   private async runDevAgentPass(
     storyId: string,
@@ -392,6 +443,7 @@ Rules:
     }
 
     if (!isRefinement && contextBlock) {
+      // Pass 1 only — include context files selected by Lead Dev
       userLines.push(
         ``,
         `── Context Files (selected by Lead Developer) ──────────────────────────`,
@@ -401,6 +453,7 @@ Rules:
     }
 
     if (isRefinement && priorOutputJson) {
+      // Pass 2 — send prior output for refinement (no context files to reduce token cost)
       userLines.push(
         ``,
         `── Your Initial Implementation (Pass 1) — Review and refine this ───────`,
@@ -437,21 +490,22 @@ Rules:
       messages: [{ role: 'user', content: userLines.join('\n') }],
     });
 
-    const text = response.content.find(b => b.type === 'text')?.text ?? '{}';
+    const rawResponse = response.content.find(b => b.type === 'text')?.text ?? '{}';
     try {
-      const cleaned = text.replace(/^```[a-z]*\n?/m, '').replace(/```\s*$/m, '').trim();
-      const parsed = JSON.parse(cleaned);
+      const cleaned = rawResponse.replace(/^```[a-z]*\n?/m, '').replace(/```\s*$/m, '').trim();
+      const parsed = this.parseJsonWithFallback(storyId, cleaned);
+      const p = parsed as Record<string, unknown>;
       return {
-        files: Array.isArray(parsed.files)
-          ? parsed.files.filter(
+        files: Array.isArray(p.files)
+          ? (p.files as unknown[]).filter(
               (f: unknown) =>
                 f !== null &&
                 typeof f === 'object' &&
                 typeof (f as Record<string, unknown>).path === 'string' &&
                 typeof (f as Record<string, unknown>).content === 'string',
-            )
+            ) as Array<{ path: string; content: string }>
           : [],
-        summary: typeof parsed.summary === 'string' ? parsed.summary : '',
+        summary: typeof p.summary === 'string' ? p.summary : '',
         inputTokens: response.usage.input_tokens,
         outputTokens: response.usage.output_tokens,
       };
@@ -465,6 +519,8 @@ Rules:
       };
     }
   }
+
+  // ── Code Reviewer ─────────────────────────────────────────────────────────
 
   private async runCodeReviewer(
     storyId: string,
@@ -530,14 +586,15 @@ severity rules (only meaningful for REVISION_NEEDED):
       messages: [{ role: 'user', content: userPrompt }],
     });
 
-    const text = response.content.find(b => b.type === 'text')?.text ?? '{}';
+    const rawResponse = response.content.find(b => b.type === 'text')?.text ?? '{}';
     try {
-      const cleaned = text.replace(/^```[a-z]*\n?/m, '').replace(/```\s*$/m, '').trim();
-      const parsed = JSON.parse(cleaned);
+      const cleaned = rawResponse.replace(/^```[a-z]*\n?/m, '').replace(/```\s*$/m, '').trim();
+      const parsed = this.parseJsonWithFallback(storyId, cleaned);
+      const p = parsed as Record<string, unknown>;
       return {
-        verdict: parsed.verdict === 'APPROVED' ? 'APPROVED' : 'REVISION_NEEDED',
-        notes: typeof parsed.notes === 'string' ? parsed.notes : '',
-        severity: parsed.severity === 'low' ? 'low' : 'high',
+        verdict: p.verdict === 'APPROVED' ? 'APPROVED' : 'REVISION_NEEDED',
+        notes: typeof p.notes === 'string' ? p.notes : '',
+        severity: p.severity === 'low' ? 'low' : 'high',
         inputTokens: response.usage.input_tokens,
         outputTokens: response.usage.output_tokens,
       };
@@ -554,6 +611,8 @@ severity rules (only meaningful for REVISION_NEEDED):
       };
     }
   }
+
+  // ── Escalation ────────────────────────────────────────────────────────────
 
   private logEscalation(
     storyId: string,
@@ -599,6 +658,8 @@ severity rules (only meaningful for REVISION_NEEDED):
     }
   }
 
+  // ── File writing ──────────────────────────────────────────────────────────
+
   private writeFile(storyId: string, filePath: string, content: string): void {
     const repoPath = this.config.repoPath;
     const absPath = path.resolve(repoPath, filePath);
@@ -615,19 +676,32 @@ severity rules (only meaningful for REVISION_NEEDED):
     }
   }
 
+  // ── Git operations ────────────────────────────────────────────────────────
+
   private commitAndPush(storyId: string, branchName: string, message: string): void {
     const repoPath = this.config.repoPath;
-    const safeMessage = message.replace(/"/g, "'");
     try {
       execSync(`git -C "${repoPath}" add -A`, { stdio: 'pipe' });
-      execSync(`git -C "${repoPath}" commit -m "${safeMessage}"`, { stdio: 'pipe' });
+
+      // Bug #1752 — use spawnSync args-array for git commit to handle newlines,
+      // backticks, parens, and other special characters in commit messages verbatim
+      // (execSync shell-string would break on those characters)
+      const commitResult = spawnSync('git', ['-C', repoPath, 'commit', '-m', message], {
+        encoding: 'utf-8',
+        stdio: 'pipe',
+      });
+      if (commitResult.status !== 0) {
+        throw new Error(`git commit failed: ${commitResult.stderr}`);
+      }
+
+      // Pull before push — merge failures happen locally, not on remote
       try {
         execSync(`git -C "${repoPath}" pull --rebase origin ${branchName}`, {
           stdio: 'pipe',
           timeout: 30_000,
         });
       } catch {
-        // Remote branch doesn't exist yet
+        // Remote branch doesn't exist yet — expected for new story branches
       }
       execSync(`git -C "${repoPath}" push -u origin ${branchName}`, {
         stdio: 'pipe',
@@ -635,9 +709,12 @@ severity rules (only meaningful for REVISION_NEEDED):
       });
       logger.info(`Story ${storyId} — committed and pushed ${branchName}`);
     } catch (err) {
+      // Per Prime Directive #2 — never lose code. Files are on disk; surface the failure.
       throw new Error(`Git commit/push failed for story ${storyId}: ${err}`);
     }
   }
+
+  // ── Repo setup ────────────────────────────────────────────────────────────
 
   private ensureRepo(): void {
     if (fs.existsSync(path.join(this.config.repoPath, '.git'))) return;
@@ -674,10 +751,16 @@ severity rules (only meaningful for REVISION_NEEDED):
         execSync(`git -C "${repoPath}" checkout -b ${branchName}`, { stdio: 'pipe' });
       } catch {
         try {
+          // Branch exists locally — switch to it and reset to target base
           execSync(`git -C "${repoPath}" checkout ${branchName}`, { stdio: 'pipe' });
           execSync(`git -C "${repoPath}" reset --hard origin/${target}`, { stdio: 'pipe' });
         } catch {
-          try { execSync(`git -C "${repoPath}" branch -D ${branchName}`, { stdio: 'pipe' }); } catch { /* ignore */ }
+          // Force-delete stale local branch ref and recreate clean from target
+          try {
+            execSync(`git -C "${repoPath}" branch -D ${branchName}`, { stdio: 'pipe' });
+          } catch {
+            /* ignore */
+          }
           execSync(`git -C "${repoPath}" checkout -b ${branchName}`, { stdio: 'pipe' });
         }
       }
@@ -696,6 +779,8 @@ severity rules (only meaningful for REVISION_NEEDED):
       return 'unknown';
     }
   }
+
+  // ── Repo tree ─────────────────────────────────────────────────────────────
 
   private buildRepoTree(): string {
     const repoPath = this.config.repoPath;
@@ -730,13 +815,15 @@ severity rules (only meaningful for REVISION_NEEDED):
     return lines.join('\n');
   }
 
+  // ── Context loading ───────────────────────────────────────────────────────
+
   private loadContextFiles(filePaths: string[]): string {
     const repoPath = this.config.repoPath;
     const blocks: string[] = [];
 
     for (const filePath of filePaths) {
       const absPath = path.resolve(repoPath, filePath);
-      if (!absPath.startsWith(path.resolve(repoPath))) continue;
+      if (!absPath.startsWith(path.resolve(repoPath))) continue; // path traversal guard
       if (!fs.existsSync(absPath)) {
         blocks.push(`=== ${filePath} ===\n(file not found)`);
         continue;
@@ -754,6 +841,8 @@ severity rules (only meaningful for REVISION_NEEDED):
 
     return blocks.join('\n\n');
   }
+
+  // ── Cost estimation ───────────────────────────────────────────────────────
 
   private estimateCost(inputTokens: number, outputTokens: number): number {
     return (inputTokens * COST_PER_M_INPUT + outputTokens * COST_PER_M_OUTPUT) / 1_000_000;
