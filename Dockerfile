@@ -11,14 +11,15 @@ ENV CARGO_HOME=/tmp/cargo-home
 # Copy package manifests first for better layer caching
 COPY package.json package-lock.json* ./
 
-RUN npm ci --omit=dev
+# Install all deps (including devDeps for TypeScript compiler)
+RUN npm ci
 
 # Copy source and build configuration
 COPY tsconfig.json ./
 COPY src/ ./src/
 
-# Compile TypeScript
-RUN npm run build
+# Compile TypeScript, then prune dev deps
+RUN npm run build && npm prune --omit=dev
 
 # Runtime defaults
 ENV PORT=3001
