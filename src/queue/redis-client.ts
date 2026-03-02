@@ -23,7 +23,7 @@ export function getRedisClient(): Redis {
 // Dedicated client for PUBLISH — must not share with blocking BRPOP client.
 let publishInstance: Redis | null = null;
 
-function getPublishClient(): Redis {
+export function getPublishClient(): Redis {
   if (!publishInstance) {
     const connectionString = process.env.REDIS_CONNECTION_STRING;
     if (!connectionString) {
