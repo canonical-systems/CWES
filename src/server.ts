@@ -142,9 +142,41 @@ async function runJobInProcess(executionId: string, job: ExecutionJob): Promise<
     );
 
     sendSseEvent(executionId, { type: 'completed', jobId: job.jobId, outcome });
+
+    if (isRedisConfigured()) {
+      const payload = JSON.stringify({
+        jobId: job.jobId,
+        storyId: job.storyId,
+        runId: job.runId,
+        workBranch: job.workBranch,
+        adoProject: job.adoProject,
+        adoRepoId: job.adoRepoId,
+        success: outcome.success,
+        outcome,
+      });
+      await publish(`cwes:exec:result:${job.runId}`, payload).catch((err) => {
+        console.error(`[server] Failed to publish result for runId=${job.runId}: ${err}`);
+      });
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     sendSseEvent(executionId, { type: 'failed', jobId: job.jobId, error: message });
+
+    if (isRedisConfigured()) {
+      const payload = JSON.stringify({
+        jobId: job.jobId,
+        storyId: job.storyId,
+        runId: job.runId,
+        workBranch: job.workBranch,
+        adoProject: job.adoProject,
+        adoRepoId: job.adoRepoId,
+        success: false,
+        error: message,
+      });
+      await publish(`cwes:exec:result:${job.runId}`, payload).catch((pubErr) => {
+        console.error(`[server] Failed to publish failure for runId=${job.runId}: ${pubErr}`);
+      });
+    }
   }
 }
 
