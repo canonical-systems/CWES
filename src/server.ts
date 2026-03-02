@@ -154,9 +154,11 @@ async function runJobInProcess(executionId: string, job: ExecutionJob): Promise<
         success: outcome.success,
         outcome,
       });
+      console.log(`[server] Publishing result to cwes:exec:result:${job.runId} (success=${outcome.success})`);
       await publish(`cwes:exec:result:${job.runId}`, payload).catch((e: unknown) => {
         console.error(`[server] Failed to publish result for runId=${job.runId}: ${e}`);
       });
+      console.log(`[server] Published result for runId=${job.runId}`);
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
