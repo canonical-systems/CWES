@@ -3,7 +3,7 @@ FROM node:20-alpine
 WORKDIR /app
 
 # Install Rust and cargo for the cargo check feedback loop (Pass 2b)
-RUN apk add --no-cache rust cargo
+RUN apk add --no-cache rust cargo git
 
 # Set CARGO_HOME to a writable temp directory (avoids permission issues)
 ENV CARGO_HOME=/tmp/cargo-home
