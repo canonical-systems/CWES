@@ -1,6 +1,6 @@
 import express, { Request, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
-import { getRedisClient, isRedisConfigured } from './queue/redis-client';
+import { getRedisClient, isRedisConfigured, publish } from './queue/redis-client';
 import { enqueueJob } from './queue/redis-queue';
 import type { ExecutionJob } from './queue/redis-queue';
 import { RedisQueueConsumer } from './queue/redis-queue';
@@ -154,8 +154,8 @@ async function runJobInProcess(executionId: string, job: ExecutionJob): Promise<
         success: outcome.success,
         outcome,
       });
-      await publish(`cwes:exec:result:${job.runId}`, payload).catch((err) => {
-        console.error(`[server] Failed to publish result for runId=${job.runId}: ${err}`);
+      await publish(`cwes:exec:result:${job.runId}`, payload).catch((e: unknown) => {
+        console.error(`[server] Failed to publish result for runId=${job.runId}: ${e}`);
       });
     }
   } catch (err) {
@@ -173,8 +173,8 @@ async function runJobInProcess(executionId: string, job: ExecutionJob): Promise<
         success: false,
         error: message,
       });
-      await publish(`cwes:exec:result:${job.runId}`, payload).catch((pubErr) => {
-        console.error(`[server] Failed to publish failure for runId=${job.runId}: ${pubErr}`);
+      await publish(`cwes:exec:result:${job.runId}`, payload).catch((e: unknown) => {
+        console.error(`[server] Failed to publish failure for runId=${job.runId}: ${e}`);
       });
     }
   }
