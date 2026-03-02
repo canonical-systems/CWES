@@ -1,5 +1,5 @@
 import Anthropic from '@anthropic-ai/sdk';
-import { execSync } from 'child_process';
+import { execSync, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -72,6 +72,69 @@ export class StoryExecutor {
     };
   }
 
+  /**
+   * Detects the repository type by inspecting Cargo.toml.
+   * Returns 'rust-workspace' only when Cargo.toml contains a [workspace] section.
+   */
+  detectRepoType(repoPath: string): 'rust-workspace' | 'other' {
+    const cargoTomlPath = path.join(repoPath, 'Cargo.toml');
+    if (!fs.existsSync(cargoTomlPath)) {
+      return 'other';
+    }
+    try {
+      const content = fs.readFileSync(cargoTomlPath, 'utf-8');
+      // Check for [workspace] section in Cargo.toml
+      if (/^\[workspace\]/m.test(content)) {
+        return 'rust-workspace';
+      }
+    } catch {
+      // Cannot read file — treat as non-Rust
+    }
+    return 'other';
+  }
+
+  /**
+   * Runs cargo check for Rust workspace repos when CARGO_CHECK_ENABLED=true.
+   * Returns compiler errors if check fails, or null if skipped/passed.
+   */
+  private runCargoCheck(repoPath: string): string | null {
+    const cargoCheckEnabled = process.env.CARGO_CHECK_ENABLED === 'true';
+    const isRustWorkspace = this.detectRepoType(repoPath) === 'rust-workspace';
+
+    if (!cargoCheckEnabled || !isRustWorkspace) {
+      return null;
+    }
+
+    try {
+      const checkResult = spawnSync('cargo', [
+        'check', '--workspace', '--message-format', 'short'
+      ], {
+        cwd: repoPath,
+        encoding: 'utf-8',
+        env: {
+          ...process.env,
+          CARGO_HOME: process.env.CARGO_HOME ?? '/tmp/cargo-home',
+        },
+      });
+
+      if (checkResult.error) {
+        // cargo binary not found in PATH
+        logger.warn('cargo not found — skipping cargo check');
+        return null;
+      }
+
+      if (checkResult.status !== 0) {
+        // Pass 2b: feed compiler errors back to Dev Agent
+        return checkResult.stderr ?? null;
+      }
+
+      return null;
+    } catch {
+      logger.warn('cargo not found — skipping cargo check');
+      return null;
+    }
+  }
+
   async execute(
     storyId: string,
     runId: string,
@@ -117,6 +180,7 @@ export class StoryExecutor {
         contextBlock,
         contextResult.approach,
         null,
+        null,
       );
       totalInputTokens += pass1.inputTokens;
       totalOutputTokens += pass1.outputTokens;
@@ -124,6 +188,17 @@ export class StoryExecutor {
       logger.info(
         `Story ${storyId} — Dev Agent Pass 1: ${pass1.files.length} files, "${pass1.summary}"`,
       );
+
+      // Write Pass 1 files so cargo check can inspect them
+      for (const file of pass1.files) {
+        this.writeFile(storyId, file.path, file.content);
+      }
+
+      // ── Pass 2b: cargo check (opt-in via CARGO_CHECK_ENABLED) ─────────────
+      const cargoErrors = this.runCargoCheck(this.config.repoPath);
+      if (cargoErrors) {
+        logger.info(`Story ${storyId} — Pass 2b: cargo check found errors, feeding back to Dev Agent`);
+      }
 
       logger.info(`Story ${storyId} — Pass 2 Dev Agent: refinement`);
       const pass1OutputJson = JSON.stringify(
@@ -139,6 +214,7 @@ export class StoryExecutor {
         contextBlock,
         contextResult.approach,
         pass1OutputJson,
+        cargoErrors,
       );
       totalInputTokens += pass2.inputTokens;
       totalOutputTokens += pass2.outputTokens;
@@ -275,6 +351,7 @@ Max 15 files. Paths relative to repository root.`;
     contextBlock: string,
     approach: string,
     priorOutputJson: string | null,
+    cargoErrors: string | null,
   ): Promise<{
     files: Array<{ path: string; content: string }>;
     summary: string;
@@ -329,8 +406,22 @@ Rules:
         `── Your Initial Implementation (Pass 1) — Review and refine this ───────`,
         priorOutputJson,
         `────────────────────────────────────────────────────────────────────────`,
+      );
+
+      if (cargoErrors) {
+        userLines.push(
+          ``,
+          `── Cargo Check Errors (Pass 2b) — Fix these compiler errors ─────────────`,
+          cargoErrors,
+          `────────────────────────────────────────────────────────────────────────`,
+        );
+      }
+
+      userLines.push(
         ``,
-        `Refine the implementation above. Fix bugs, improve quality, ensure all acceptance criteria are met. Return the complete refined implementation as JSON.`,
+        `Refine the implementation above. Fix bugs, improve quality, ensure all acceptance criteria are met.${
+          cargoErrors ? ' Fix all cargo compiler errors listed above.' : ''
+        } Return the complete refined implementation as JSON.`,
       );
     } else {
       userLines.push(
