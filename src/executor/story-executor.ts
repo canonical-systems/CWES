@@ -638,12 +638,14 @@ export class StoryExecutor {
       );
     }
 
-    const response = await this.client.messages.create({
+    // Use streaming for large token budgets (SDK v0.39+ requires streaming for max_tokens > 16384)
+    const stream = this.client.messages.stream({
       model: this.config.model,
       max_tokens: 32768,
       system: systemPrompt,
       messages: [{ role: 'user', content: userLines.join('\n') }],
     });
+    const response = await stream.finalMessage();
 
     const text = response.content.find(b => b.type === 'text')?.text ?? '{}';
     try {
