@@ -839,15 +839,19 @@ export class StoryExecutor {
       execSync(`git -C "${repoPath}" config user.name "CWES Executor"`, { stdio: 'pipe' });
       execSync(`git -C "${repoPath}" add -A`, { stdio: 'pipe' });
       execSync(`git -C "${repoPath}" commit -m "${safeMessage}"`, { stdio: 'pipe' });
-      // Attempt to rebase on top of remote branch (may not exist yet — that's OK)
+
+      // Story 1981 fix: pull from targetBranch (not branchName which doesn't exist remotely)
+      const targetBranch = this.config.targetBranch ?? 'parallel-dev';
       try {
-        execSync(`git -C "${repoPath}" pull --rebase origin ${branchName}`, {
+        execSync(`git -C "${repoPath}" pull --rebase origin ${targetBranch}`, {
           stdio: 'pipe',
           timeout: 30_000,
         });
       } catch {
-        // Remote branch doesn't exist yet — ignore
+        // Pull failed (network issue or branch mismatch) — proceed with push anyway
+        logger.warn(`Story ${storyId} — pull --rebase origin ${targetBranch} failed, proceeding with push`);
       }
+
       execSync(`git -C "${repoPath}" push -u origin ${branchName}`, {
         stdio: 'pipe',
         timeout: 60_000,
