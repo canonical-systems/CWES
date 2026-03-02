@@ -5,6 +5,9 @@ let redisInstance: Redis | null = null;
 /**
  * Returns a singleton ioredis client.
  * Throws if REDIS_CONNECTION_STRING is not set.
+ *
+ * NOTE: This client may be used for blocking commands (BRPOP).
+ * Do NOT use it for pub/sub publish — use getPublishClient() instead.
  */
 export function getRedisClient(): Redis {
   if (!redisInstance) {
@@ -17,6 +20,20 @@ export function getRedisClient(): Redis {
   return redisInstance;
 }
 
+// Dedicated client for PUBLISH — must not share with blocking BRPOP client.
+let publishInstance: Redis | null = null;
+
+function getPublishClient(): Redis {
+  if (!publishInstance) {
+    const connectionString = process.env.REDIS_CONNECTION_STRING;
+    if (!connectionString) {
+      throw new Error('REDIS_CONNECTION_STRING environment variable is not set');
+    }
+    publishInstance = new Redis(connectionString);
+  }
+  return publishInstance;
+}
+
 /**
  * Returns true if REDIS_CONNECTION_STRING is configured.
  */
@@ -26,9 +43,10 @@ export function isRedisConfigured(): boolean {
 
 /**
  * Publish a message to a Redis channel.
+ * Uses a dedicated connection so it never blocks on BRPOP.
  */
 export async function publish(channel: string, message: string): Promise<void> {
-  const client = getRedisClient();
+  const client = getPublishClient();
   await client.publish(channel, message);
 }
 
