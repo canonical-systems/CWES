@@ -1,6 +1,6 @@
 import express, { Request, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
-import { getRedisClient, isRedisConfigured, publish } from './queue/redis-client';
+import { getRedisClient, getPublishClient, isRedisConfigured, publish } from './queue/redis-client';
 import { enqueueJob } from './queue/redis-queue';
 import type { ExecutionJob } from './queue/redis-queue';
 import { RedisQueueConsumer } from './queue/redis-queue';
@@ -159,6 +159,15 @@ async function runJobInProcess(executionId: string, job: ExecutionJob): Promise<
         console.error(`[server] Failed to publish result for runId=${job.runId}: ${e}`);
       });
       console.log(`[server] Published result for runId=${job.runId}`);
+
+      // Persistent result queue: push to runner's dedicated list for reliable delivery
+      if (job.runnerResultQueue) {
+        const listClient = getPublishClient(); // reuse non-blocking publish client
+        await listClient.rpush(job.runnerResultQueue, payload).catch((e: unknown) => {
+          console.error(`[server] Failed to rpush result to ${job.runnerResultQueue}: ${e}`);
+        });
+        console.log(`[server] Pushed result to ${job.runnerResultQueue} for runId=${job.runId}`);
+      }
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -178,6 +187,15 @@ async function runJobInProcess(executionId: string, job: ExecutionJob): Promise<
       await publish(`cwes:exec:result:${job.runId}`, payload).catch((e: unknown) => {
         console.error(`[server] Failed to publish failure for runId=${job.runId}: ${e}`);
       });
+
+      // Persistent result queue: push to runner's dedicated list for reliable delivery
+      if (job.runnerResultQueue) {
+        const listClient = getPublishClient(); // reuse non-blocking publish client
+        await listClient.rpush(job.runnerResultQueue, payload).catch((e: unknown) => {
+          console.error(`[server] Failed to rpush result to ${job.runnerResultQueue}: ${e}`);
+        });
+        console.log(`[server] Pushed result to ${job.runnerResultQueue} for runId=${job.runId}`);
+      }
     }
   }
 }

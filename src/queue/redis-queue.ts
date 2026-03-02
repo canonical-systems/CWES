@@ -18,6 +18,7 @@ export interface ExecutionJob {
   adoProject: string;
   adoRepoId: string;
   config: StoryExecutorConfig;
+  runnerResultQueue?: string;
 }
 
 const QUEUE_KEY = 'cwes:execution:queue';
