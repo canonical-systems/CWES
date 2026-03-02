@@ -835,6 +835,8 @@ export class StoryExecutor {
     // Replace double-quotes to avoid shell injection in the commit message
     const safeMessage = message.replace(/"/g, "'");
     try {
+      execSync(`git -C "${repoPath}" config user.email "cwes@canonical.systems"`, { stdio: 'pipe' });
+      execSync(`git -C "${repoPath}" config user.name "CWES Executor"`, { stdio: 'pipe' });
       execSync(`git -C "${repoPath}" add -A`, { stdio: 'pipe' });
       execSync(`git -C "${repoPath}" commit -m "${safeMessage}"`, { stdio: 'pipe' });
       // Attempt to rebase on top of remote branch (may not exist yet — that's OK)
