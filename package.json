@@ -2,7 +2,8 @@
   "name": "@synaptic/cwes",
   "version": "1.0.0",
   "description": "Continuous Workflow Execution Service",
-  "main": "dist/server.js",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc",
     "start": "node dist/server.js",
@@ -10,10 +11,14 @@
     "test": "jest"
   },
   "dependencies": {
-    "ioredis": "^5.3.2"
+    "ioredis": "^5.3.2",
+    "@anthropic-ai/sdk": "^0.39.0",
+    "azure-devops-node-api": "^14.1.0",
+    "winston": "^3.11.0"
   },
   "devDependencies": {
     "@types/node": "^20.10.0",
+    "@types/jest": "^29.5.12",
     "typescript": "^5.3.3",
     "ts-node": "^10.9.2"
   }
