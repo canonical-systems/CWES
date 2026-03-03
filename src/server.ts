@@ -1,231 +1,168 @@
-import express, { Request, Response } from 'express';
-import { v4 as uuidv4 } from 'uuid';
-import { getRedisClient, getPublishClient, isRedisConfigured, publish } from './queue/redis-client';
-import { enqueueJob } from './queue/redis-queue';
-import type { ExecutionJob } from './queue/redis-queue';
-import { RedisQueueConsumer } from './queue/redis-queue';
-import { StoryExecutor } from './executor/story-executor';
-import type { StoryExecutorConfig } from './executor/story-executor';
-import * as path from 'path';
-import * as fs from 'fs';
+import Redis from 'ioredis';
+import { loadConfig } from './config';
+import { BacklogDrainer } from './backlog';
+import { executeStory } from './executor';
 
-const app = express();
-app.use(express.json());
+const config = loadConfig();
 
-const PORT = parseInt(process.env.PORT ?? '3001', 10);
-const WORKSPACE_DIR = process.env.WORKSPACE_DIR ?? '/tmp/cwes-workspaces';
+const redis = new Redis({
+  host: config.redis.host,
+  port: config.redis.port,
+  password: config.redis.password,
+  maxRetriesPerRequest: null, // Required for BLPOP
+});
 
-// ── In-memory SSE stream registry ──────────────────────────────────────────
-const sseClients = new Map<string, Response[]>();
+const publishRedis = new Redis({
+  host: config.redis.host,
+  port: config.redis.port,
+  password: config.redis.password,
+});
 
-function sendSseEvent(executionId: string, data: Record<string, unknown>): void {
-  const clients = sseClients.get(executionId) ?? [];
-  const payload = `data: ${JSON.stringify(data)}\n\n`;
-  for (const res of clients) {
+let currentConcurrentExecutions = 0;
+let isShuttingDown = false;
+
+// Initialize BacklogDrainer
+const backlogDrainer = new BacklogDrainer(
+  publishRedis,
+  config.backlog,
+  {
+    async enqueue(storyId: string, payload: any): Promise<void> {
+      await publishRedis.rpush(
+        config.queue.executionQueueName,
+        JSON.stringify({ storyId, payload })
+      );
+    },
+  }
+);
+
+/**
+ * Main execution loop
+ * Pulls jobs from Redis queue and executes them with concurrency control
+ */
+async function executionLoop(): Promise<void> {
+  console.log('[CWES] Starting execution loop...');
+  console.log(`[CWES] MAX_CONCURRENT_PER_REPLICA: ${config.concurrency.maxConcurrentPerReplica}`);
+
+  while (!isShuttingDown) {
     try {
-      res.write(payload);
-    } catch {
-      // client disconnected
+      // Check concurrency limit before polling queue
+      if (currentConcurrentExecutions >= config.concurrency.maxConcurrentPerReplica) {
+        console.log(
+          `[CWES] At concurrency limit (${currentConcurrentExecutions}/${config.concurrency.maxConcurrentPerReplica}), waiting 1s...`
+        );
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        continue;
+      }
+
+      // BLPOP with 5 second timeout to allow periodic concurrency checks
+      const result = await redis.blpop(config.queue.executionQueueName, 5);
+
+      if (!result) {
+        // Timeout, loop continues
+        continue;
+      }
+
+      const [, jobData] = result;
+      const job = JSON.parse(jobData);
+
+      console.log(
+        `[CWES] Dequeued job: ${job.storyId} (concurrent: ${currentConcurrentExecutions + 1}/${config.concurrency.maxConcurrentPerReplica})`
+      );
+
+      // Execute asynchronously with concurrency tracking
+      currentConcurrentExecutions++;
+      executeStoryWithTracking(job)
+        .catch(error => {
+          console.error(`[CWES] Unhandled error executing ${job.storyId}:`, error);
+        });
+
+    } catch (error) {
+      console.error('[CWES] Error in execution loop:', error);
+      // Brief pause before retrying
+      await new Promise(resolve => setTimeout(resolve, 1000));
     }
+  }
+
+  console.log('[CWES] Execution loop stopped');
+}
+
+/**
+ * Execute a story and track concurrency
+ */
+async function executeStoryWithTracking(job: any): Promise<void> {
+  try {
+    await executeStory(job.storyId, job.payload, redis);
+  } finally {
+    currentConcurrentExecutions--;
+    console.log(
+      `[CWES] Story ${job.storyId} completed (concurrent: ${currentConcurrentExecutions}/${config.concurrency.maxConcurrentPerReplica})`
+    );
   }
 }
 
-// ── GET /health ─────────────────────────────────────────────────────────────
-app.get('/health', (_req: Request, res: Response) => {
-  res.json({ status: 'ok', service: 'cwes', timestamp: new Date().toISOString() });
-});
+/**
+ * Graceful shutdown handler
+ */
+function setupGracefulShutdown(): void {
+  const shutdown = async (signal: string) => {
+    console.log(`[CWES] Received ${signal}, starting graceful shutdown...`);
+    isShuttingDown = true;
 
-// ── POST /execute ────────────────────────────────────────────────────────────
-app.post('/execute', async (req: Request, res: Response) => {
-  const {
-    storyId,
-    runId,
-    title,
-    description,
-    acceptanceCriteria,
-    repoPath: incomingRepoPath,
-    targetBranch,
-    repoRemoteUrl,
-    adoProject,
-    adoRepoId,
-    config: incomingConfig,
-  } = req.body as Partial<ExecutionJob & { config: StoryExecutorConfig }>;
+    // Stop accepting new jobs from backlog
+    backlogDrainer.stop();
 
-  if (!storyId || !runId) {
-    res.status(400).json({ error: 'storyId and runId are required' });
-    return;
-  }
+    // Wait for in-flight executions to complete (max 30s)
+    const shutdownTimeout = 30000;
+    const startTime = Date.now();
+    
+    while (currentConcurrentExecutions > 0) {
+      const elapsed = Date.now() - startTime;
+      if (elapsed > shutdownTimeout) {
+        console.warn(
+          `[CWES] Shutdown timeout reached with ${currentConcurrentExecutions} executions still running`
+        );
+        break;
+      }
+      
+      console.log(
+        `[CWES] Waiting for ${currentConcurrentExecutions} executions to complete...`
+      );
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
 
-  const executionId = uuidv4();
-  const resolvedRepoPath =
-    incomingRepoPath ??
-    path.join(WORKSPACE_DIR, `${storyId}-${Date.now()}`);
+    // Close Redis connections
+    await redis.quit();
+    await publishRedis.quit();
 
-  const job: ExecutionJob = {
-    jobId: executionId,
-    storyId: storyId!,
-    runId: runId!,
-    title: title ?? `Story ${storyId}`,
-    description: description ?? '',
-    acceptanceCriteria: acceptanceCriteria ?? '',
-    repoPath: resolvedRepoPath,
-    targetBranch: targetBranch ?? process.env.TARGET_BRANCH ?? 'main',
-    workBranch: `synaptic/story-${storyId}`,
-    repoRemoteUrl: repoRemoteUrl ?? process.env.REPO_REMOTE_URL ?? '',
-    adoProject: adoProject ?? process.env.ADO_PROJECT ?? '',
-    adoRepoId: adoRepoId ?? '',
-    config: {
-      repoPath: resolvedRepoPath,
-      targetBranch: targetBranch ?? process.env.TARGET_BRANCH ?? 'main',
-      apiKey: process.env.ANTHROPIC_API_KEY,
-      model: process.env.LLM_MODEL,
-      adoPat: process.env.ADO_PAT,
-      repoRemoteUrl: repoRemoteUrl ?? process.env.REPO_REMOTE_URL,
-      ...(incomingConfig ?? {}),
-    },
+    console.log('[CWES] Shutdown complete');
+    process.exit(0);
   };
 
-  if (isRedisConfigured()) {
-    try {
-      const redis = getRedisClient();
-      await enqueueJob(redis, job);
-      res.status(202).json({ executionId });
-    } catch (err) {
-      console.error('[server] Failed to enqueue job', err);
-      res.status(500).json({ error: 'Failed to enqueue job' });
-    }
-  } else {
-    // Fallback: run in-process when Redis is not configured
-    res.status(202).json({ executionId });
-    runJobInProcess(executionId, job);
-  }
-});
-
-// ── GET /stream/:executionId  (SSE) ─────────────────────────────────────────
-app.get('/stream/:executionId', (req: Request, res: Response) => {
-  const { executionId } = req.params;
-
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders();
-
-  const clients = sseClients.get(executionId) ?? [];
-  clients.push(res);
-  sseClients.set(executionId, clients);
-
-  req.on('close', () => {
-    const remaining = (sseClients.get(executionId) ?? []).filter((c) => c !== res);
-    if (remaining.length === 0) {
-      sseClients.delete(executionId);
-    } else {
-      sseClients.set(executionId, remaining);
-    }
-  });
-});
-
-// ── In-process job runner (fallback / consumer path) ────────────────────────
-async function runJobInProcess(executionId: string, job: ExecutionJob): Promise<void> {
-  try {
-    sendSseEvent(executionId, { type: 'started', jobId: job.jobId, storyId: job.storyId });
-
-    // Ensure workspace directory exists
-    fs.mkdirSync(path.dirname(job.repoPath), { recursive: true });
-
-    const executor = new StoryExecutor(job.config);
-    const outcome = await executor.execute(
-      job.storyId,
-      job.runId,
-      job.title,
-      job.description,
-      job.acceptanceCriteria,
-    );
-
-    sendSseEvent(executionId, { type: 'completed', jobId: job.jobId, outcome });
-
-    if (isRedisConfigured()) {
-      const payload = JSON.stringify({
-        jobId: job.jobId,
-        storyId: job.storyId,
-        runId: job.runId,
-        workBranch: job.workBranch,
-        adoProject: job.adoProject,
-        adoRepoId: job.adoRepoId,
-        success: outcome.success,
-        outcome,
-      });
-      console.log(`[server] Publishing result to cwes:exec:result:${job.runId} (success=${outcome.success})`);
-      await publish(`cwes:exec:result:${job.runId}`, payload).catch((e: unknown) => {
-        console.error(`[server] Failed to publish result for runId=${job.runId}: ${e}`);
-      });
-      console.log(`[server] Published result for runId=${job.runId}`);
-
-      // Persistent result queue: push to runner's dedicated list for reliable delivery
-      if (job.runnerResultQueue) {
-        const listClient = getPublishClient(); // reuse non-blocking publish client
-        await listClient.rpush(job.runnerResultQueue, payload).catch((e: unknown) => {
-          console.error(`[server] Failed to rpush result to ${job.runnerResultQueue}: ${e}`);
-        });
-        console.log(`[server] Pushed result to ${job.runnerResultQueue} for runId=${job.runId}`);
-      }
-    }
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    sendSseEvent(executionId, { type: 'failed', jobId: job.jobId, error: message });
-
-    if (isRedisConfigured()) {
-      const payload = JSON.stringify({
-        jobId: job.jobId,
-        storyId: job.storyId,
-        runId: job.runId,
-        workBranch: job.workBranch,
-        adoProject: job.adoProject,
-        adoRepoId: job.adoRepoId,
-        success: false,
-        error: message,
-      });
-      await publish(`cwes:exec:result:${job.runId}`, payload).catch((e: unknown) => {
-        console.error(`[server] Failed to publish failure for runId=${job.runId}: ${e}`);
-      });
-
-      // Persistent result queue: push to runner's dedicated list for reliable delivery
-      if (job.runnerResultQueue) {
-        const listClient = getPublishClient(); // reuse non-blocking publish client
-        await listClient.rpush(job.runnerResultQueue, payload).catch((e: unknown) => {
-          console.error(`[server] Failed to rpush result to ${job.runnerResultQueue}: ${e}`);
-        });
-        console.log(`[server] Pushed result to ${job.runnerResultQueue} for runId=${job.runId}`);
-      }
-    }
-  }
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
-// ── Start Redis consumer (if configured) ────────────────────────────────────
-function startConsumer(): void {
-  if (!isRedisConfigured()) {
-    console.log('[server] REDIS_CONNECTION_STRING not set — running in single-process mode');
-    return;
-  }
+/**
+ * Start the CWES service
+ */
+async function start(): Promise<void> {
+  console.log('[CWES] Starting CWES service...');
+  console.log('[CWES] Configuration:', JSON.stringify(config, null, 2));
 
-  try {
-    const redis = getRedisClient();
-    const consumer = new RedisQueueConsumer(redis, async (job) => {
-      await runJobInProcess(job.jobId, job);
-    });
-    consumer.start().catch((err) => {
-      console.error('[server] Consumer crashed', err);
-      process.exit(1);
-    });
-  } catch (err) {
-    console.error('[server] Failed to start Redis consumer', err);
-    process.exit(1);
-  }
+  // Start backlog drainer (no-op if disabled)
+  backlogDrainer.start();
+
+  // Setup graceful shutdown
+  setupGracefulShutdown();
+
+  // Start execution loop
+  await executionLoop();
 }
 
-// ── Bootstrap ────────────────────────────────────────────────────────────────
-app.listen(PORT, () => {
-  console.log(`[server] CWES HTTP server listening on port ${PORT}`);
-  startConsumer();
+// Start the service
+start().catch(error => {
+  console.error('[CWES] Fatal error:', error);
+  process.exit(1);
 });
 
-export { app };
+export { backlogDrainer };
