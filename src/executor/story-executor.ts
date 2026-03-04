@@ -852,6 +852,18 @@ export class StoryExecutor {
         logger.warn(`Story ${storyId} — pull --rebase origin ${targetBranch} failed, proceeding with push`);
       }
 
+      // Bug #2067: delete stale remote branch before pushing to avoid non-fast-forward
+      // rejection when a previous ANDON run left the branch on the remote with different history.
+      try {
+        execSync(`git -C "${repoPath}" push origin --delete ${branchName}`, {
+          stdio: 'pipe',
+          timeout: 30_000,
+        });
+        logger.info(`Story ${storyId} — deleted stale remote branch ${branchName}`);
+      } catch {
+        // Branch did not exist on remote — ignore
+      }
+
       execSync(`git -C "${repoPath}" push -u origin ${branchName}`, {
         stdio: 'pipe',
         timeout: 60_000,

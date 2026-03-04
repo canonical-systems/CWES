@@ -86,16 +86,48 @@ async function executionLoop(): Promise<void> {
   console.log('[CWES] Execution loop stopped');
 }
 
+// Bug #2065: max time a single story execution is allowed to run before
+// the slot is force-released. Default 35 minutes — long enough for any
+// legitimate story but short enough to recover from a hung Anthropic call.
+const EXECUTION_TIMEOUT_MS =
+  parseInt(process.env.CWES_EXECUTION_TIMEOUT_MS ?? '2100000', 10); // 35 min
+
 /**
- * Execute a story and track concurrency
+ * Execute a story and track concurrency.
+ * Bug #2065 fix: race the execution against a timeout so a hung executeStory()
+ * cannot permanently occupy a concurrency slot and stall the BLPOP loop.
  */
 async function executeStoryWithTracking(job: any): Promise<void> {
+  const timeoutPromise = new Promise<never>((_, reject) =>
+    setTimeout(
+      () => reject(new Error(`Story ${job.storyId} execution timed out after ${EXECUTION_TIMEOUT_MS / 60000} minutes`)),
+      EXECUTION_TIMEOUT_MS
+    )
+  );
+
   try {
-    await executeStory(job.storyId, job.payload, redis);
+    await Promise.race([executeStory(job.storyId, job.payload, redis), timeoutPromise]);
+  } catch (err) {
+    // Log timeout or execution errors — both are non-fatal for the loop
+    console.error(`[CWES] Story ${job.storyId} failed:`, err instanceof Error ? err.message : err);
+    // Attempt to publish failure result so the runner can clean up its activeRuns entry
+    try {
+      const resultKey = job.payload?.runnerResultQueue;
+      if (resultKey) {
+        await publishRedis.lpush(resultKey, JSON.stringify({
+          runId: job.payload?.runId ?? job.storyId,
+          storyId: job.storyId,
+          success: false,
+          error: err instanceof Error ? err.message : String(err),
+        }));
+      }
+    } catch (publishErr) {
+      console.error(`[CWES] Failed to publish timeout failure for story ${job.storyId}:`, publishErr);
+    }
   } finally {
     currentConcurrentExecutions--;
     console.log(
-      `[CWES] Story ${job.storyId} completed (concurrent: ${currentConcurrentExecutions}/${config.concurrency.maxConcurrentPerReplica})`
+      `[CWES] Story ${job.storyId} slot released (concurrent: ${currentConcurrentExecutions}/${config.concurrency.maxConcurrentPerReplica})`
     );
   }
 }
