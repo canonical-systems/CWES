@@ -5,18 +5,25 @@ import { executeStory } from './executor';
 
 const config = loadConfig();
 
-const redis = new Redis({
-  host: config.redis.host,
-  port: config.redis.port,
-  password: config.redis.password,
-  maxRetriesPerRequest: null, // Required for BLPOP
-});
+// Support both REDIS_CONNECTION_STRING (full rediss:// URL) and
+// separate REDIS_HOST/PORT/PASSWORD env vars.
+// ioredis accepts a URL string directly and enables TLS automatically
+// for the 'rediss://' scheme — required for Azure Cache for Redis port 6380.
+function createRedisClient(opts?: { maxRetriesPerRequest?: null }): Redis {
+  const connStr = process.env.REDIS_CONNECTION_STRING;
+  if (connStr) {
+    return new Redis(connStr, { maxRetriesPerRequest: opts?.maxRetriesPerRequest ?? null } as any);
+  }
+  return new Redis({
+    host: config.redis.host,
+    port: config.redis.port,
+    password: config.redis.password,
+    maxRetriesPerRequest: opts?.maxRetriesPerRequest ?? null,
+  });
+}
 
-const publishRedis = new Redis({
-  host: config.redis.host,
-  port: config.redis.port,
-  password: config.redis.password,
-});
+const redis = createRedisClient({ maxRetriesPerRequest: null });
+const publishRedis = createRedisClient();
 
 let currentConcurrentExecutions = 0;
 let isShuttingDown = false;
