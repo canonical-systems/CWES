@@ -1,0 +1,87 @@
+name: Deploy CWES Service
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: 'Image tag (defaults to git SHA)'
+        required: false
+        type: string
+
+env:
+  REGISTRY: acrsynapticdev.azurecr.io
+  IMAGE_NAME: cwes-service
+  CONTAINER_NAME: cwes-service
+  RESOURCE_GROUP: rg-cwes
+  ENVIRONMENT: cae-cwes
+
+jobs:
+  build-and-deploy:
+    name: Build & Deploy CWES
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Determine image tag
+        id: tag
+        run: |
+          if [ -n "${{ inputs.image_tag }}" ]; then
+            echo "TAG=${{ inputs.image_tag }}" >> $GITHUB_OUTPUT
+          else
+            echo "TAG=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Build image via ACR
+        run: |
+          az acr build \
+            --registry ${{ env.REGISTRY }} \
+            --image ${{ env.IMAGE_NAME }}:${{ steps.tag.outputs.TAG }} \
+            --image ${{ env.IMAGE_NAME }}:latest \
+            .
+
+      - name: Tear down existing container
+        run: |
+          az containerapp delete \
+            --name ${{ env.CONTAINER_NAME }} \
+            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --yes || true
+
+      - name: Deploy new container
+        run: |
+          az containerapp create \
+            --name ${{ env.CONTAINER_NAME }} \
+            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --environment ${{ env.ENVIRONMENT }} \
+            --image ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.tag.outputs.TAG }} \
+            --registry-server ${{ env.REGISTRY }} \
+            --cpu 2.0 \
+            --memory 4Gi \
+            --min-replicas 1 \
+            --max-replicas 5 \
+            --ingress external \
+            --target-port 3001 \
+            --env-vars \
+              PORT=3001 \
+              NODE_ENV=production \
+              CWES_EXECUTION_TIMEOUT_MS=2100000 \
+              "ANTHROPIC_API_KEY=${{ secrets.ANTHROPIC_API_KEY }}" \
+              "DATABASE_URL=${{ secrets.DATABASE_URL }}" \
+              "REDIS_CONNECTION_STRING=${{ secrets.REDIS_CONNECTION_STRING }}"
+
+      - name: Health check
+        run: |
+          FQDN=$(az containerapp show \
+            --name ${{ env.CONTAINER_NAME }} \
+            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --query "properties.configuration.ingress.fqdn" -o tsv)
+          echo "CWES FQDN: https://${FQDN}"
+          sleep 30
+          curl -sf "https://${FQDN}/health" || (sleep 60 && curl -sf "https://${FQDN}/health")
+          echo "Health check passed"
