@@ -832,13 +832,14 @@ export class StoryExecutor {
 
   private commitAndPush(storyId: string, branchName: string, message: string): void {
     const repoPath = this.config.repoPath;
-    // Replace double-quotes to avoid shell injection in the commit message
-    const safeMessage = message.replace(/"/g, "'");
+    // Write commit message to temp file to avoid shell metacharacter issues (Bug: $100 burn)
+    const msgFile = path.join(repoPath, '.git', 'CWES_COMMIT_MSG');
+    fs.writeFileSync(msgFile, message, 'utf-8');
     try {
       execSync(`git -C "${repoPath}" config user.email "cwes@canonical.systems"`, { stdio: 'pipe' });
       execSync(`git -C "${repoPath}" config user.name "CWES Executor"`, { stdio: 'pipe' });
       execSync(`git -C "${repoPath}" add -A`, { stdio: 'pipe' });
-      execSync(`git -C "${repoPath}" commit -m "${safeMessage}"`, { stdio: 'pipe' });
+      execSync(`git -C "${repoPath}" commit -F "${msgFile}"`, { stdio: 'pipe' });
 
       // Story 1981 fix: pull from targetBranch (not branchName which doesn't exist remotely)
       const targetBranch = this.config.targetBranch ?? 'parallel-dev';
