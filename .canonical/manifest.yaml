@@ -1,0 +1,223 @@
+# .canonical/manifest.yaml
+# SPEC-06 | Tier 1 | Epic 6.2: Lock Architecture
+# Story: SYN-1505
+# DogFoodToo — Full platform rebuild
+
+schema_version: "1.0"
+
+# ── Product Metadata ─────────────────────────────────────────────────────────
+product:
+  name: "CWES"
+  full_name: "Canonical Web Engineering System"
+  description: >
+    Full platform rebuild of the DogFoodToo system, providing a canonical,
+    locked, and reproducible architecture for web engineering workflows.
+  version: "0.1.0"
+  target_branch: "DogFoodToo"
+  repository: "DogFoodToo"
+  maintainers:
+    - role: "Lead Developer"
+      contact: "team@dogfoodtoo.internal"
+  license: "UNLICENSED"
+  created_at: "2024-01-01"
+  tags:
+    - "cwes"
+    - "dogfoodtoo"
+    - "platform-rebuild"
+    - "lock-architecture"
+
+# ── Spec References ──────────────────────────────────────────────────────────
+#
+# Each entry documents a specification that governs some aspect of CWES.
+# Fields:
+#   id          - Spec identifier
+#   title       - Human-readable title
+#   tier        - Priority tier (1 = highest)
+#   epic        - Parent epic (if applicable)
+#   story_id    - Originating story (if applicable)
+#   description - Short summary of the spec's scope
+#   status      - One of: active | draft | deprecated
+#   path        - Relative path to the spec document in this repository
+#
+spec_refs:
+  - id: "SPEC-01"
+    title: "Platform Foundation"
+    tier: 1
+    description: "Establishes foundational conventions for the CWES platform."
+    status: "active"
+    path: "docs/specs/SPEC-01.md"
+
+  - id: "SPEC-02"
+    title: "Build System"
+    tier: 1
+    description: "Defines the canonical build toolchain and output structure."
+    status: "active"
+    path: "docs/specs/SPEC-02.md"
+
+  - id: "SPEC-03"
+    title: "Dependency Locking"
+    tier: 1
+    description: "Specifies dependency lock file format and integrity requirements."
+    status: "active"
+    path: "docs/specs/SPEC-03.md"
+
+  - id: "SPEC-04"
+    title: "CI/CD Pipeline"
+    tier: 1
+    description: "Describes the continuous integration and delivery pipeline topology."
+    status: "active"
+    path: "docs/specs/SPEC-04.md"
+
+  - id: "SPEC-05"
+    title: "Canonical Tooling"
+    tier: 1
+    description: "Enumerates approved tools and their pinned versions for CWES."
+    status: "active"
+    path: "docs/specs/SPEC-05.md"
+
+  - id: "SPEC-06"
+    title: "Lock Architecture"
+    tier: 1
+    epic: "Epic 6.2: Lock Architecture"
+    story_id: "SYN-1505"
+    description: >
+      Defines the canonical manifest structure (.canonical/manifest.yaml),
+      product metadata schema, spec reference conventions, and CI gate
+      definitions for CWES. This spec is the authoritative source for
+      manifest validation rules and lock-architecture enforcement.
+    status: "active"
+    path: "docs/specs/SPEC-06.md"
+
+# ── CI Gate Definitions ───────────────────────────────────────────────────────
+#
+# Gates are evaluated in declaration order. All gates with required: true
+# must pass before a merge to target_branch is permitted.
+#
+# Gate fields:
+#   id          - Unique gate identifier (kebab-case)
+#   name        - Human-readable gate name
+#   description - What the gate validates
+#   spec_ref    - Governing spec ID
+#   required    - Whether gate failure blocks the merge
+#   on          - List of CI events that trigger this gate (push | pull_request | schedule)
+#   checks      - Ordered list of individual checks within the gate
+#
+ci_gates:
+
+  # ── Gate 1: Manifest Integrity ─────────────────────────────────────────────
+  - id: "gate-manifest-integrity"
+    name: "Manifest Integrity Check"
+    description: >
+      Validates that .canonical/manifest.yaml is present at the repository
+      root and conforms to schema_version 1.0.
+    spec_ref: "SPEC-06"
+    required: true
+    on:
+      - push
+      - pull_request
+    checks:
+      - id: "check-manifest-exists"
+        description: "Ensure .canonical/manifest.yaml exists at repository root."
+        command: "test -f .canonical/manifest.yaml"
+        fail_message: ".canonical/manifest.yaml is missing from the repository root."
+
+      - id: "check-manifest-schema"
+        description: "Validate manifest structure against schema_version 1.0."
+        command: "python scripts/validate_manifest.py .canonical/manifest.yaml"
+        fail_message: "manifest.yaml failed schema validation."
+
+  # ── Gate 2: Product Metadata Completeness ─────────────────────────────────
+  - id: "gate-product-metadata"
+    name: "Product Metadata Completeness"
+    description: >
+      Ensures all required product metadata fields are populated:
+      name, full_name, version, target_branch, and maintainers.
+    spec_ref: "SPEC-06"
+    required: true
+    on:
+      - push
+      - pull_request
+    checks:
+      - id: "check-required-fields"
+        description: >
+          Validate that name, full_name, version, target_branch, and
+          maintainers are all non-empty in the manifest.
+        command: "python scripts/validate_manifest.py --strict .canonical/manifest.yaml"
+        fail_message: "One or more required product metadata fields are missing or empty."
+
+  # ── Gate 3: Spec Reference Completeness ───────────────────────────────────
+  - id: "gate-spec-refs"
+    name: "Spec Reference Completeness"
+    description: >
+      Verifies that every spec_ref entry in the manifest resolves to an
+      existing document in the repository at the declared path.
+    spec_ref: "SPEC-06"
+    required: true
+    on:
+      - push
+      - pull_request
+    checks:
+      - id: "check-spec-docs-exist"
+        description: "Assert each spec_ref[].path points to an existing file."
+        command: "python scripts/check_spec_refs.py .canonical/manifest.yaml"
+        fail_message: "One or more spec_ref paths do not resolve to existing documents."
+
+  # ── Gate 4: Lock Architecture Compliance ──────────────────────────────────
+  - id: "gate-lock-compliance"
+    name: "Lock Architecture Compliance"
+    description: >
+      Ensures all lockfiles declared in lock_architecture.lockfile_paths are
+      present and that their SHA-256 hashes are consistent with the values
+      recorded in .canonical/lockfile.sha256.
+    spec_ref: "SPEC-06"
+    required: true
+    on:
+      - push
+      - pull_request
+    checks:
+      - id: "check-lockfiles-present"
+        description: "Verify each lockfile listed in lock_architecture.lockfile_paths exists."
+        command: "python scripts/check_lockfiles.py .canonical/manifest.yaml"
+        fail_message: "One or more required lockfiles are absent."
+
+      - id: "check-lockfiles-consistent"
+        description: "Cross-validate current lockfile SHA-256 hashes against .canonical/lockfile.sha256."
+        command: "python scripts/verify_lock_integrity.py .canonical/manifest.yaml"
+        fail_message: "Lockfile hash mismatch detected — dependency tree may have changed without a lock update."
+
+  # ── Gate 5: Branch Target Validation ──────────────────────────────────────
+  - id: "gate-branch-target"
+    name: "Branch Target Validation"
+    description: >
+      Asserts that the CI run targets the branch declared as
+      product.target_branch in the manifest. Prevents accidental
+      gate execution against unintended branches.
+    spec_ref: "SPEC-06"
+    required: true
+    on:
+      - pull_request
+    checks:
+      - id: "check-target-branch"
+        description: "Assert current PR base branch matches product.target_branch."
+        command: "python scripts/check_branch.py .canonical/manifest.yaml"
+        fail_message: "CI target branch does not match the declared product.target_branch."
+
+# ── Lock Architecture Settings ────────────────────────────────────────────────
+#
+# Controls how the lock-architecture enforcement layer behaves.
+# Referenced by gate-lock-compliance and by scripts/check_lockfiles.py.
+#
+lock_architecture:
+  enabled: true
+  strict_mode: true
+  hash_algorithm: "sha256"
+  digest_file: ".canonical/lockfile.sha256"
+  enforce_on_merge: true
+  allow_dirty: false
+  lockfile_paths:
+    - "package-lock.json"
+    - "yarn.lock"
+    - "Pipfile.lock"
+    - "poetry.lock"
+    - "requirements.lock"
+    - ".canonical/lockfile.sha256"
